@@ -9,7 +9,6 @@ import tempfile
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from sarpyx.utils.timeseries import fingerprint
 from sarpyx.utils.timeseries_metadata import product_id
 
 SERIES_SCHEMA = pa.schema([
@@ -18,6 +17,8 @@ SERIES_SCHEMA = pa.schema([
         "series_id", "modality_id", "modality", "acquisition_mode",
         "source_datetime", "pair_name", "master_datetime", "slave_datetime",
         "source_relative_path", "membership_source",
+        "metadata_uri", "terrain_uri", "processing_fingerprint",
+        "product_name", "master_product_name", "slave_product_name",
     )],
     ("height", pa.int64()), ("width", pa.int64()),
 ])
@@ -122,26 +123,24 @@ class MembershipIndex:
         return list(memberships.values())
 
 
-def write_series_memberships(dataset, kind, identity, rows):
-    """Independent immutable Parquet fragments; no shared-file append or raster copies."""
-    groups = defaultdict(list)
-    for row in rows:
-        groups[(row["series_id"], row["modality"])].append(row)
-    references = []
-    for (series, modality), records in sorted(groups.items()):
-        records.sort(key=lambda row: (row["cell_id"], row["swath"], row["uri"]))
-        batch_id = fingerprint(records)
-        parent = Path(dataset) / "series" / series / modality / (
-            "pairs" if kind == "pair" else "acquisitions") / identity
-        target = parent / f"{batch_id}.parquet"
-        parent.mkdir(parents=True, exist_ok=True)
-        if not target.exists():
-            with tempfile.NamedTemporaryFile(dir=parent, suffix=".parquet", delete=False) as temp:
-                temporary = Path(temp.name)
-            try:
-                pq.write_table(pa.Table.from_pylist(records, schema=SERIES_SCHEMA), temporary, compression="zstd")
-                temporary.replace(target)
-            finally:
-                temporary.unlink(missing_ok=True)
-        references.append(target.relative_to(dataset).as_posix())
-    return references
+def update_dataset_index(dataset, kind, rows):
+    """Single finalizer, under dataset_lock; atomic replacement, stable row keys."""
+    target = Path(dataset) / ("pairs.parquet" if kind == "pair" else "database.parquet")
+    previous = pq.read_table(target).to_pylist() if target.exists() else []
+    records = {}
+    for row in [*previous, *rows]:
+        key = tuple(row.get(name) for name in (
+            "modality", "series_id", "observation_id", "swath", "cell_id"))
+        normalized = {field.name: row.get(field.name) for field in SERIES_SCHEMA}
+        if key in records and records[key] != normalized:
+            raise ValueError(f"Conflicting dataset index row: {key}")
+        records[key] = normalized
+    table = pa.Table.from_pylist([records[key] for key in sorted(records)], schema=SERIES_SCHEMA)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stage:
+        temporary = Path(stage.name)
+    try:
+        pq.write_table(table, temporary, compression="zstd")
+        temporary.replace(target)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return target

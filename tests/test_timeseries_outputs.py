@@ -5,6 +5,7 @@ import argparse
 import importlib.util
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -22,12 +23,34 @@ from sarpyx.utils.timeseries import (
     find_assets, load_observation, normalized_fields, pair_source_bands, publish_tile,
 )
 from sarpyx.utils.timeseries_metadata import (
-    export_metadata, processed_documents, product_id,
+    metadata_rows, processed_documents, product_id,
 )
 from sarpyx.utils.timeseries_membership import MembershipIndex
+from sarpyx.utils.timeseries_integrity import (
+    dataset_lock, verify_checksums, write_checksums,
+)
 
 REFERENCE = "S1A_IW_SLC__1SDV_20200101T000000_20200101T000025_000001"
 SECONDARY = "S1A_IW_SLC__1SDV_20200113T000000_20200113T000025_000002"
+
+
+def section_records(rows, section, role=None):
+    """Reconstruct fixture records only; production Parquet stays flat."""
+    records = {}
+    for row in rows:
+        if row["section"] != section or (role is not None and row["role"] != role):
+            continue
+        record = records.setdefault((row["role"], row["record_index"]), {
+            "source": row.get("source"), "path": row.get("path"), "unit": row.get("unit")})
+        value = row.get("numeric_value")
+        if value is None:
+            value = row["value"]
+        field = row["field"]
+        if field.startswith("coefficients["):
+            record.setdefault("coefficients", []).append(value)
+        else:
+            record[field] = value
+    return list(records.values())
 
 
 def native(path, pair=False, offset=0):
@@ -74,6 +97,74 @@ def snap_topo_names(swath="IW1", dates="19Jan2025_12Feb2025"):
 
 
 class TimeseriesTests(unittest.TestCase):
+    def test_integrity_detects_modified_missing_and_extra_files(self):
+        dataset = self.root / "integrity"
+        dataset.mkdir()
+        content = dataset / "chunk"
+        content.write_bytes(b"original")
+        with dataset_lock(dataset):
+            write_checksums(dataset)
+        self.assertEqual(verify_checksums(dataset), 1)
+        content.write_bytes(b"modified")
+        with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+            verify_checksums(dataset)
+        content.unlink()
+        with self.assertRaisesRegex(ValueError, "missing file"):
+            verify_checksums(dataset)
+        content.write_bytes(b"original")
+        (dataset / "extra").write_bytes(b"extra")
+        with self.assertRaisesRegex(ValueError, "Unlisted"):
+            verify_checksums(dataset)
+        (dataset / "extra").unlink()
+        script = Path(__file__).resolve().parents[2] / "scripts/verify_worldsar_dataset.py"
+        checked = subprocess.run([sys.executable, str(script), str(dataset)],
+                                 capture_output=True, text=True, check=True)
+        self.assertIn("Verified 1 files", checked.stdout)
+        (dataset / "alias").symlink_to(content)
+        with self.assertRaisesRegex(ValueError, "symlinks"):
+            verify_checksums(dataset)
+
+    def test_concurrent_index_finalizers_do_not_lose_rows(self):
+        dataset = self.root / "concurrent"
+        dataset.mkdir()
+        code = """
+import sys
+from pathlib import Path
+from sarpyx.utils.timeseries_integrity import dataset_lock, write_checksums, verify_checksums
+from sarpyx.utils.timeseries_membership import update_dataset_index
+root = Path(sys.argv[1])
+with dataset_lock(root):
+    if (root / 'checksums.sha256').exists():
+        verify_checksums(root)
+    update_dataset_index(root, 'acquisition', [{
+        'modality': 'S1', 'series_id': '631', 'observation_id': sys.argv[2],
+        'swath': 'IW1', 'cell_id': 'cell', 'uri': sys.argv[2] + '.zarr'}])
+    write_checksums(root)
+"""
+        children = [subprocess.Popen(
+            [sys.executable, "-c", code, str(dataset), str(i)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for i in range(3)]
+        for child in children:
+            stdout, stderr = child.communicate(timeout=60)
+            self.assertEqual(child.returncode, 0, stdout + stderr)
+        self.assertEqual(len(pq.read_table(dataset / "database.parquet")), 3)
+        verify_checksums(dataset)
+
+    def test_cell_names_and_conflicting_rerun_are_not_overwritten(self):
+        source = self.root / "source.zarr"
+        native(source)
+        asset = self._publish(source)
+        path = self.root / "dataset" / asset["uri"]
+        self.assertEqual(path.name, "123U_456R.zarr")
+        self.assertTrue(path.with_suffix(".parquet").exists())
+        original = zarr.open_group(str(path), mode="r")["gslc"][:]
+        zarr.open_group(str(source), mode="a")["bands/i_VV"][:] = 99
+        with self.assertRaisesRegex(ValueError, "Conflicting"):
+            self._publish(source)
+        np.testing.assert_array_equal(zarr.open_group(str(path), mode="r")["gslc"][:], original)
+        self.assertTrue(source.exists())
+
     def test_pair_child_paths_use_parent_output_once(self):
         script = Path(__file__).resolve().parents[2] / "scripts/worldsar_process_timeseries_pair.sh"
         text = script.read_text()
@@ -84,7 +175,7 @@ class TimeseriesTests(unittest.TestCase):
         # to right, so referencing PAIR_OUTPUT after assigning it doubles IW1.
         result = subprocess.run(
             ["bash", "-c", 'PAIR_OUTPUT=/parent; WORK_OUTPUT=/parent; swath=IW1; '
-             'staging=/stage; PAIR_LOG=/log/run.log; ' + assignments +
+             'PAIR_LOG=/log/run.log; ' + assignments +
              """      bash -c 'printf "%s\\n%s\\n" "$PAIR_OUTPUT" "$PAIR_TILES_DIR"'"""],
             check=True, capture_output=True, text=True,
         )
@@ -279,11 +370,11 @@ class TimeseriesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             normalized_fields(group, "acquisition")
 
-    def _publish(self, path, identity=REFERENCE, metadata_refs=None):
+    def _publish(self, path, identity=REFERENCE):
         return publish_tile(
             path, self.root / "dataset", kind="acquisition", identity=identity,
             swath="IW1", grid_id="grid-test", acquisition_ids=[identity],
-            metadata_refs=metadata_refs or {}, processing={"dem": {"name": "test"}},
+            metadata=[], processing={"dem": {"name": "test"}},
         )
 
     def test_roundtrip_reuse_and_no_alignment_changes(self):
@@ -302,7 +393,7 @@ class TimeseriesTests(unittest.TestCase):
         native(other, offset=4.25)
         self._publish(other, SECONDARY)
         # Different sampling must not be falsely deduplicated or resampled.
-        self.assertEqual(len(list((self.root / "dataset").glob("data/static/*/*.zarr"))), 2)
+        self.assertEqual(len(list((self.root / "dataset").glob("sar/S1/terrain/*/*.zarr"))), 2)
 
     def test_static_deduplicated_across_acquisitions(self):
         a, b = self.root / "a.zarr", self.root / "b.zarr"
@@ -310,7 +401,7 @@ class TimeseriesTests(unittest.TestCase):
         native(b)
         self._publish(a)
         self._publish(b, SECONDARY)
-        self.assertEqual(len(list((self.root / "dataset").glob("data/static/*/*.zarr"))), 1)
+        self.assertEqual(len(list((self.root / "dataset").glob("sar/S1/terrain/*/*.zarr"))), 1)
 
     def test_metadata_units_models_and_applied_orbits(self):
         root = ET.fromstring("""<MDElem name="Abstracted_Metadata">
@@ -326,15 +417,15 @@ class TimeseriesTests(unittest.TestCase):
             <MDATTR name="coefficient">1.25</MDATTR>
           </MDElem>
         </MDElem>""")
-        metadata = export_metadata(self.root, REFERENCE, [("IW1/final.dim", root)])
-        table = pq.read_table(metadata / "summary.parquet").to_pylist()[0]
+        metadata = metadata_rows(REFERENCE, [("IW1/final.dim", root)])
+        table = section_records(metadata, "summary")[0]
         self.assertEqual(table["radar_frequency_hz"], 5.405e9)
         self.assertEqual(table["range_bandwidth_hz"], 50e6)
-        orbit = pq.read_table(metadata / "orbit_states.parquet").to_pylist()[0]
+        orbit = section_records(metadata, "orbit_states")[0]
         self.assertEqual(orbit["orbit_kind"], "applied_snap")
         self.assertEqual(orbit["vy_m_s"], 7500)
-        self.assertTrue(any("Doppler" in row["path"] for row in pq.read_table(metadata / "fields.parquet").to_pylist()))
-        self.assertEqual(metadata, export_metadata(self.root, REFERENCE, [("IW1/final.dim", root)]))
+        self.assertTrue(any("Doppler" in row["path"] for row in section_records(metadata, "fields")))
+        self.assertEqual(metadata, metadata_rows(REFERENCE, [("IW1/final.dim", root)]))
 
     def test_processed_metadata_in_isolated_tops_directory(self):
         dim = self.root / "worldsar_tmp_fixture" / "IW1" / "final_TC.dim"
@@ -357,11 +448,11 @@ class TimeseriesTests(unittest.TestCase):
           <dcEstimate><azimuthTime>2020-01-01T00:00:00Z</azimuthTime>
             <t0>0.005</t0><dataDcPolynomial>10 20 30</dataDcPolynomial>
           </dcEstimate></product>""")
-        metadata = export_metadata(self.root, REFERENCE, [("s1-iw1-vv.xml", root)])
-        summary = pq.read_table(metadata / "summary.parquet").to_pylist()[0]
+        metadata = metadata_rows(REFERENCE, [("s1-iw1-vv.xml", root)])
+        summary = section_records(metadata, "summary")[0]
         self.assertEqual(summary["range_bandwidth_hz"], 50e6)
         self.assertEqual(summary["azimuth_bandwidth_hz"], 1200)
-        row = pq.read_table(metadata / "doppler.parquet").to_pylist()[0]
+        row = section_records(metadata, "doppler")[0]
         self.assertEqual(row["coefficients"], [10, 20, 30])
 
     def test_sampled_look_vectors(self):
@@ -373,8 +464,8 @@ class TimeseriesTests(unittest.TestCase):
             <latitude>0</latitude><longitude>0</longitude><height>0</height>
             <line>1</line><pixel>2</pixel>
           </geolocationGridPoint></product>""")
-        metadata = export_metadata(self.root, REFERENCE, [("iw1.xml", root)])
-        look = pq.read_table(metadata / "look_vectors.parquet").to_pylist()[0]
+        metadata = metadata_rows(REFERENCE, [("iw1.xml", root)])
+        look = section_records(metadata, "look_vectors")[0]
         self.assertGreater(look["up"], .99)
         self.assertAlmostEqual(sum(look[key] ** 2 for key in ("east", "north", "up")), 1)
         self.assertEqual(look["orbit_kind"], "source_annotation")
@@ -421,7 +512,7 @@ class TimeseriesTests(unittest.TestCase):
             database=self.database, pairs=self.pairs,
             dataset=self.root / "dataset", run_dir=run, tiles=run / "tiles",
             product=[product], kind="acquisition", grid=grid, swath=None,
-            use_esd=True, run_id="fixture", receipt=run / "receipt.json", discard_intermediates=False,
+            use_esd=True, run_id="fixture", discard_intermediates=False,
         )
         manifest = module.publish(args)
         self.assertEqual(manifest["assets"][0]["swath"], "IW1")
@@ -429,7 +520,11 @@ class TimeseriesTests(unittest.TestCase):
         self.assertFalse(outside.exists())
         self.assertEqual(manifest["skipped_unassigned_cells"], ["outside-cell"])
         self.assertTrue((args.dataset / manifest["assets"][0]["uri"]).exists())
-        self.assertEqual(len(list(args.dataset.rglob("assets.parquet"))), 1)
+        self.assertTrue((args.dataset / "database.parquet").exists())
+        self.assertTrue((args.dataset / "pairs.parquet").exists())
+        for name in ("runs", "series", "catalog", "metadata", "data"):
+            self.assertFalse((args.dataset / name).exists())
+        self.assertGreater(verify_checksums(args.dataset), 0)
         self.assertEqual(len(find_assets(args.dataset, "123U_456R", kind="acquisition", swath="IW1")), 1)
         self.assertEqual(find_assets(args.dataset, "123U_456R", kind="pair"), [])
         for series in ("631", "962"):
@@ -437,21 +532,31 @@ class TimeseriesTests(unittest.TestCase):
             self.assertEqual(len(grouped), 1)
             self.assertEqual(grouped[0]["uri"], manifest["assets"][0]["uri"])
         metadata = load_observation(args.dataset, manifest["assets"][0]["uri"])["metadata"]
-        self.assertIn("summary", metadata["acquisition"])
-        self.assertIn("acquisition_processing", metadata)
-        # Re-running produces only another receipt, not another scientific copy.
+        rows = metadata.to_pylist()
+        self.assertTrue(section_records(rows, "summary", "acquisition"))
+        self.assertTrue(section_records(rows, "summary", "acquisition_processing"))
+        self.assertTrue(all(not pa.types.is_nested(field.type) for field in metadata.schema))
+        # Re-running reuses the same assets and index rows, without receipts.
         dim.parent.parent.rename(run / "worldsar_tmp_another_attempt")
         dim = run / "worldsar_tmp_another_attempt" / "IW1" / "final_TC.dim"
         native(tile)
-        args.receipt = run / "receipt-again.json"
         args.run_id = "fixture-again"
         args.discard_intermediates = True
         module.publish(args)
-        self.assertEqual(len(list(args.dataset.glob("data/acquisitions/*/IW1/*/*.zarr"))), 1)
-        self.assertEqual(len(list(args.dataset.rglob("assets.parquet"))), 1)
+        self.assertEqual(len(list(args.dataset.glob("sar/S1/acquisitions/*/IW1/*.zarr"))), 1)
+        self.assertEqual(len(pq.read_table(args.dataset / "database.parquet")), 2)
+        verify_checksums(args.dataset)
         self.assertFalse(dim.exists())
         self.assertFalse(dim.with_suffix(".data").exists())
         self.assertTrue((run / "keep.log").exists())
+        # A later publication must not bless changed stored bytes.
+        sidecar = args.dataset / manifest["assets"][0]["metadata_uri"]
+        with sidecar.open("ab") as stream:
+            stream.write(b"corruption")
+        native(tile)
+        with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
+            module.publish(args)
+        self.assertTrue(tile.exists())
 
     def test_failed_normalization_keeps_native_input(self):
         script = Path(__file__).resolve().parents[2] / "scripts" / "publish_worldsar_timeseries.py"
@@ -471,12 +576,12 @@ class TimeseriesTests(unittest.TestCase):
             database=self.database, pairs=self.pairs,
             dataset=self.root / "dataset", run_dir=run, tiles=run / "tiles",
             product=[product], kind="acquisition", grid=grid, swath=None,
-            use_esd=True, run_id="fixture", receipt=run / "receipt.json",
+            use_esd=True, run_id="fixture",
         )
         with self.assertRaisesRegex(ValueError, "Unclassified"):
             module.publish(args)
         self.assertTrue(tile.exists())
-        self.assertFalse(args.receipt.exists())
+        self.assertFalse((args.dataset / "runs").exists())
 
     def test_pair_publisher_end_to_end(self):
         script = Path(__file__).resolve().parents[2] / "scripts" / "publish_worldsar_timeseries.py"
@@ -505,18 +610,18 @@ class TimeseriesTests(unittest.TestCase):
             database=self.database, pairs=self.pairs,
             dataset=self.root / "dataset", run_dir=run, tiles=run / "tiles",
             product=products, kind="pair", grid=grid, swath="IW1",
-            use_esd=True, run_id="fixture", receipt=run / "receipt.json",
+            use_esd=True, run_id="fixture",
         )
         manifest = module.publish(args)
         loaded = load_observation(args.dataset, manifest["assets"][0]["uri"])
         self.assertEqual(loaded["data"]["temporal_baseline"][0], 12 * 86400)
         self.assertTrue(manifest["assets"][0]["uri"].startswith(
-            f"data/pairs/{REFERENCE}__{SECONDARY}/IW1/123U_456R/"))
+            f"sar/S1/pairs/{REFERENCE}__{SECONDARY}/IW1/123U_456R.zarr"))
         self.assertNotIn("gslc", loaded["data"])
-        baseline = loaded["metadata"]["pair_processing"]["baselines"].to_pylist()[0]
+        baseline = section_records(loaded["metadata"].to_pylist(), "baselines", "pair_processing")[0]
         self.assertEqual(baseline["numeric_value"], 123.5)
         self.assertEqual(baseline["unit"], "m")
-        self.assertEqual(len(manifest["series_membership_refs"]), 2)
+        self.assertEqual(len(pq.read_table(args.dataset / "pairs.parquet")), 2)
         explicit = find_assets(args.dataset, "123U_456R", kind="pair", series_id="631")
         inferred = find_assets(args.dataset, "123U_456R", kind="pair", series_id="962")
         self.assertEqual(explicit[0]["pair_name"], "source-pair-name")

@@ -1,4 +1,4 @@
-"""Small, content-addressed WorldSAR dataset writer.
+"""Cell-named WorldSAR dataset writer with immutable observation identities.
 
 Consumes validated native tiles. Does not change sampling or feature computation.
 """
@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import tempfile
 from datetime import datetime, timezone
@@ -15,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import zarr
 
-SCHEMA = "worldsar-timeseries-v1"
+SCHEMA = "worldsar-timeseries-v2"
 POL_RE = re.compile(r"(?:^|_)(HH|HV|VH|VV)(?:_|$)", re.I)
 IQ_RE = re.compile(r"^([iq])_(HH|HV|VH|VV)$", re.I)
 PAIR_RE = re.compile(r"^(i_ifg|q_ifg|phase_ifg|coh|coherence)_(.+)$", re.I)
@@ -93,8 +92,16 @@ def write_store(target, attrs, fields):
     """Idempotent immutable store; stage beside target, then rename."""
     target = Path(target)
     if target.exists():
-        if zarr.open_group(str(target), mode="r").attrs.get("asset_id") != attrs["asset_id"]:
+        existing = zarr.open_group(str(target), mode="r")
+        if dict(existing.attrs) != attrs:
             raise ValueError(f"Conflicting existing asset: {target}")
+        for name, (data, dims, field_attrs) in fields.items():
+            array = existing[name]
+            equal = (np.array_equal(array[:], data, equal_nan=True)
+                     if data.dtype.kind in "fc" else np.array_equal(array[:], data))
+            if (not equal or tuple(array.metadata.dimension_names) != tuple(dims)
+                    or dict(array.attrs) != field_attrs):
+                raise ValueError(f"Conflicting or corrupted existing field: {target}/{name}")
         return
     target.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix=".writing-", dir=target.parent) as temp:
@@ -122,6 +129,7 @@ def write_store(target, attrs, fields):
         except OSError:
             if not target.exists():
                 raise
+            write_store(target, attrs, fields)
 
 
 def _pol(name):
@@ -231,7 +239,7 @@ def normalized_fields(group, kind):
 
 
 def publish_tile(source, dataset, *, kind, identity, swath, grid_id,
-                 acquisition_ids, metadata_refs, processing):
+                 acquisition_ids, metadata, processing):
     source, dataset = Path(source), Path(dataset)
     for component in (identity, swath, grid_id):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", component) or component in {".", ".."}:
@@ -264,12 +272,16 @@ def publish_tile(source, dataset, *, kind, identity, swath, grid_id,
     attrs_out = {
         "schema": SCHEMA, "kind": kind, "cell_id": cell, "grid_id": grid_id,
         "observation_id": identity, "acquisition_ids": acquisition_ids, "swath": swath,
-        "metadata_refs": metadata_refs, "processing": processing,
+        "metadata_id": fingerprint(metadata), "processing": processing,
+        "processing_fingerprint": fingerprint(processing),
         "pass_direction": attrs.get("pass_direction"), "mission": attrs.get("mission"),
         "acquisition_time": attrs.get("acquisition_time"),
         **spatial,
     }
-    data_root = dataset / "data"
+    data_root = dataset / "sar" / "S1"
+    target = data_root / ("pairs" if kind == "pair" else "acquisitions") / identity / swath / f"{cell}.zarr"
+    sidecar = target.with_suffix(".parquet")
+    attrs_out["metadata_ref"] = relative_asset(sidecar, dataset)
     if elevation is not None:
         data, dem_attrs = elevation
         static_attrs = {"schema": SCHEMA, "kind": "static", "cell_id": cell,
@@ -278,7 +290,7 @@ def publish_tile(source, dataset, *, kind, identity, swath, grid_id,
                         "source_band_attributes": dem_attrs}
         terrain_id = fingerprint(static_attrs, {"elevation": data})
         static_attrs["asset_id"] = terrain_id
-        terrain = data_root / "static" / cell / f"{terrain_id}.zarr"
+        terrain = data_root / "terrain" / terrain_id / f"{cell}.zarr"
         static_fields = {
             "elevation": (data, ("y", "x"), {"unit": "m", **dem_attrs}),
             "valid": (_finite(data, dem_attrs), ("y", "x"), {}),
@@ -297,11 +309,32 @@ def publish_tile(source, dataset, *, kind, identity, swath, grid_id,
         {k: v[0] for k, v in fields.items()},
     )
     attrs_out["asset_id"] = asset_id
-    target = data_root / ("pairs" if kind == "pair" else "acquisitions") / identity / swath / cell / f"{asset_id}.zarr"
+    from sarpyx.utils.timeseries_metadata import write_metadata_sidecar
+    sidecar_rows = list(metadata)
+    for name, value in (
+        ("asset_id", asset_id), ("processing_fingerprint", attrs_out["processing_fingerprint"]),
+        ("cell_id", cell), ("swath", swath), ("grid_id", grid_id),
+        ("terrain_ref", attrs_out.get("terrain_ref")),
+        ("processing", json.dumps(processing, sort_keys=True)),
+    ):
+        sidecar_rows.append({
+            "role": kind, "observation_id": identity, "section": "publication",
+            "record_index": 0, "field": name, "value": value,
+        })
+    # Check both parts for collisions; neither may silently replace a version.
+    if sidecar.exists():
+        write_metadata_sidecar(sidecar, sidecar_rows)
     write_store(target, attrs_out, fields)
+    write_metadata_sidecar(sidecar, sidecar_rows)
     return {"cell_id": cell, "swath": swath, "kind": kind, "observation_id": identity,
-            "asset_id": asset_id, "uri": relative_asset(target, dataset),
-            "height": shape[0], "width": shape[1]}
+             "asset_id": asset_id, "uri": relative_asset(target, dataset),
+             "metadata_uri": relative_asset(sidecar, dataset),
+             "terrain_uri": attrs_out.get("terrain_ref"),
+             "processing_fingerprint": attrs_out["processing_fingerprint"],
+             "product_name": acquisition_ids[0] if kind == "acquisition" else None,
+             "master_product_name": acquisition_ids[0] if kind == "pair" else None,
+             "slave_product_name": acquisition_ids[1] if kind == "pair" else None,
+             "height": shape[0], "width": shape[1]}
 
 
 def load_observation(dataset, uri):
@@ -310,28 +343,18 @@ def load_observation(dataset, uri):
 
     dataset = Path(dataset)
     group = zarr.open_group(str(dataset / uri), mode="r")
-    metadata = {}
-    for role, reference in group.attrs["metadata_refs"].items():
-        directory = dataset / reference
-        metadata[role] = {path.stem: pq.read_table(path) for path in directory.glob("*.parquet")}
+    metadata = pq.read_table(dataset / group.attrs["metadata_ref"])
     terrain = group.attrs.get("terrain_ref")
     return {"data": group, "metadata": metadata,
             "terrain": zarr.open_group(str(dataset / terrain), mode="r") if terrain else None}
 
 
 def find_assets(dataset, cell_id, *, kind=None, swath=None, series_id=None, modality="S1"):
-    """Query a cell's catalog without copying arrays or selecting a 'latest' version."""
+    """Query the two top-level indexes without copying arrays."""
     import pyarrow.dataset as ds
 
-    if series_id is None:
-        catalog = Path(dataset) / "catalog"
-        paths = sorted(str(path) for path in catalog.glob("**/assets.parquet"))
-    else:
-        for component in (str(series_id), modality):
-            if not re.fullmatch(r"[A-Za-z0-9_.-]+", component) or component in {".", ".."}:
-                raise ValueError(f"Unsafe source grouping ID: {component!r}")
-        catalog = Path(dataset) / "series" / str(series_id) / modality
-        paths = sorted(str(path) for path in catalog.glob("**/*.parquet"))
+    paths = [str(Path(dataset) / name) for name in ("database.parquet", "pairs.parquet")
+             if (Path(dataset) / name).exists()]
     if not paths:
         return []
     predicate = ds.field("cell_id") == cell_id
@@ -339,6 +362,9 @@ def find_assets(dataset, cell_id, *, kind=None, swath=None, series_id=None, moda
         predicate &= ds.field("kind") == kind
     if swath is not None:
         predicate &= ds.field("swath") == swath
+    if series_id is not None:
+        predicate &= ds.field("series_id") == str(series_id)
+    predicate &= ds.field("modality") == modality
     table = ds.dataset(paths, format="parquet").to_table(filter=predicate)
     # Two observation batches can reference the same immutable asset.
     unique = {row["uri"]: row for row in table.to_pylist()}

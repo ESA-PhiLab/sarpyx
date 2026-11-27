@@ -1,11 +1,9 @@
 """Tabular export of Sentinel annotation and applied SNAP metadata.
 
-No SNAP invocation, downloads, or inferred orbit/geometry values.
+No SNAP invocation or downloads; missing source metadata is not fabricated.
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import re
 import tempfile
 import xml.etree.ElementTree as ET
@@ -131,30 +129,6 @@ def doppler_records(root, source):
                 "coefficients": [float(v) for v in text.split()],
             })
     return records
-
-
-FIELD_SCHEMA = pa.schema([
-    ("source", pa.string()), ("path", pa.string()), ("name", pa.string()),
-    ("value", pa.string()), ("numeric_value", pa.float64()),
-    ("unit", pa.string()), ("data_type", pa.string()),
-])
-ORBIT_SCHEMA = pa.schema([
-    ("source", pa.string()), ("orbit_time", pa.string()), ("frame", pa.string()),
-    ("orbit_kind", pa.string()),
-    *[(name, pa.float64()) for name in ("x_m", "y_m", "z_m", "vx_m_s", "vy_m_s", "vz_m_s")],
-])
-DOPPLER_SCHEMA = pa.schema([
-    ("source", pa.string()), ("model", pa.string()), ("polynomial", pa.string()),
-    ("azimuth_time", pa.string()), ("reference_slant_range_time_s", pa.float64()),
-    ("coefficients", pa.list_(pa.float64())),
-])
-LOOK_SCHEMA = pa.schema([
-    ("source", pa.string()), ("azimuth_time", pa.string()),
-    ("line", pa.float64()), ("pixel", pa.float64()),
-    ("latitude_deg", pa.float64()), ("longitude_deg", pa.float64()),
-    ("height_m", pa.float64()), ("east", pa.float64()), ("north", pa.float64()),
-    ("up", pa.float64()), ("orbit_source", pa.string()), ("orbit_kind", pa.string()),
-])
 
 
 def look_vector_records(documents, orbits):
@@ -283,8 +257,8 @@ def _summary(records, acquisition_id):
     return pa.Table.from_pylist(rows, schema=schema)
 
 
-def export_metadata(dataset: Path, identity: str, documents, *, pair=False,
-                    processing=False, geometry_documents=()) -> Path:
+def metadata_rows(identity: str, documents, *, role="acquisition", geometry_documents=()):
+    """Flat scalar rows for one cell sidecar; no nested Parquet columns."""
     documents = list(documents)
     fields, orbits, doppler = [], [], []
     for source, root in documents:
@@ -294,47 +268,52 @@ def export_metadata(dataset: Path, identity: str, documents, *, pair=False,
     if not fields:
         raise ValueError(f"No annotation/processed metadata found for {identity}")
     looks = look_vector_records([*documents, *geometry_documents], orbits)
-    digest = hashlib.sha256(json.dumps({
-        "fields": fields, "looks": looks,
-        "exporter_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-    }, sort_keys=True).encode()).hexdigest()[:20]
-    parent = dataset / "metadata"
-    if processing or pair:
-        parent = parent / "processing"
-    parent = parent / ("pairs" if pair else "acquisitions") / identity
-    target = parent / digest
-    if target.exists():
-        return target
-    parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".metadata-", dir=parent) as temp:
-        stage = Path(temp) / digest
-        stage.mkdir()
-        tables = {
-            "fields": pa.Table.from_pylist(fields, schema=FIELD_SCHEMA),
-            "orbit_states": pa.Table.from_pylist(orbits, schema=ORBIT_SCHEMA),
-            "doppler": pa.Table.from_pylist(doppler, schema=DOPPLER_SCHEMA),
-            "summary": _summary(fields, identity),
-            "look_vectors": pa.Table.from_pylist(looks, schema=LOOK_SCHEMA),
-            "baselines": pa.Table.from_pylist(
-                [row for row in fields if "baseline" in row["path"].lower()],
-                schema=FIELD_SCHEMA),
-        }
-        for name, table in tables.items():
-            table = table.replace_schema_metadata({
-                b"worldsar_table": name.encode(),
-                b"schema": b"worldsar-timeseries-v1",
-                b"notes": (
-                    b"Field suffixes specify SI units; fields/baselines preserve source units and paths. "
-                    b"Look vectors: ground-to-sensor ENU at annotation tie points, linear orbit interpolation, no extrapolation."
-                ),
-            })
-            pq.write_table(table, stage / f"{name}.parquet", compression="zstd")
-        try:
-            stage.rename(target)
-        except OSError:
-            if not target.exists():
-                raise
-    return target
+    rows = []
+    sections = {
+        "fields": fields, "summary": _summary(fields, identity).to_pylist(),
+        "orbit_states": orbits, "doppler": doppler, "look_vectors": looks,
+        "baselines": [row for row in fields if "baseline" in row["path"].lower()],
+    }
+    for section, records in sections.items():
+        for index, record in enumerate(records):
+            common = {"role": role, "observation_id": identity, "section": section,
+                      "source": record.get("source"), "record_index": index,
+                      "path": record.get("path"), "unit": record.get("unit")}
+            for name, value in record.items():
+                if name in {"source", "path", "unit"}:
+                    continue
+                values = enumerate(value) if isinstance(value, list) else [(None, value)]
+                for component, scalar in values:
+                    field = name if component is None else f"{name}[{component}]"
+                    rows.append({**common, "field": field,
+                                 "value": None if scalar is None else str(scalar),
+                                 "numeric_value": _number(scalar)})
+    return rows
+
+
+METADATA_SCHEMA = pa.schema([
+    *[(name, pa.string()) for name in (
+        "role", "observation_id", "section", "source", "path", "unit", "field", "value")],
+    ("record_index", pa.int64()), ("numeric_value", pa.float64()),
+])
+
+
+def write_metadata_sidecar(path, rows):
+    """Immutable flat sidecar; reject conflicting metadata at an existing path."""
+    path = Path(path)
+    table = pa.Table.from_pylist(rows, schema=METADATA_SCHEMA)
+    if path.exists():
+        if not pq.read_table(path).equals(table):
+            raise ValueError(f"Conflicting metadata sidecar: {path}")
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stage:
+        temporary = Path(stage.name)
+    try:
+        pq.write_table(table, temporary, compression="zstd")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def processed_documents(run: Path):
