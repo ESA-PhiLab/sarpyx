@@ -121,7 +121,7 @@ def _run_single(spec, input_path, output_dir, params, gpt_memory, gpt_parallelis
         cuts_outdir = Path(cuts_outdir).expanduser() if cuts_outdir else output_dir / "tiles"
         if grid_path is not None or cuts_requested:
             grid_path = _resolve_grid_path(grid_path)
-        params.setdefault("pre_write_hook", _pre_write_hook(spec, input_path, tile_writer))
+        params.setdefault("pre_write_hook", _pre_write_hook(spec, input_path, tile_writer, params))
         params.setdefault("product_name", product_output_name(input_path))
         return spec.runner(
             input_path,
@@ -205,11 +205,17 @@ def _tiling_metadata(spec, product_wkt, grid_path, cuts_outdir, tile_writer, pre
     return metadata
 
 
-def _pre_write_hook(spec, product_path, tile_writer):
+def _pre_write_hook(spec, product_path, tile_writer, params=None):
     product_mode = getattr(spec.module, "PRODUCT_MODE", spec.product_mode)
     if tile_writer != "zarr" or product_mode not in {"S1TOPS", "S1STRIP", "S1INSAR"}:
         return None
-    subap_features = SubapFeatureConfig(enabled=False) if product_mode == "S1INSAR" else None
+    # The recipe CLI (including PBS workers) must share the H-Alpha window
+    # with derived Zarr features, just like the worldsar CLI.
+    window_size = (params or {}).get("sentinel_pdec_window_size", 5)
+    subap_features = SubapFeatureConfig(
+        enabled=product_mode != "S1INSAR", window_size=window_size,
+    )
+    subap_features.validate()
     return make_worldsar_zarr_tile_hook(
         product_path,
         product_mode=product_mode,

@@ -22,6 +22,7 @@ def steps(
     orbit_continue_on_fail: bool = False,
     sentinel_tc_source_band: str | None = None,
     sentinel_subap_decompositions: list[int] | None = None,
+    timeseries_output: bool = False,
     sentinel_pdec_window_size: int = PDEC_PARAMS["window_size"],
 ):
     subap_params = {

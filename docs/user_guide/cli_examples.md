@@ -4,6 +4,8 @@ The installed CLI surface is:
 
 - `sarpyx worldsar`
 - `sarpyx pipeline`
+- `sarpyx publish-timeseries`
+- `sarpyx verify-timeseries`
 - `sarpyx-worldsar`
 - `sarpyx-pipeline`
 
@@ -97,6 +99,63 @@ uv run sarpyx worldsar \
   --h5-to-zarr-only \
   --overwrite-zarr \
   --zarr-chunk-size 256 256
+```
+
+## Publish WorldSAR Timeseries
+
+Publication is owned by sarpyx, independently of any outer WorldSAR checkout,
+PBS configuration or task wrapper. Install the `io` extra for Parquet support.
+These commands consume **already validated** native tiles; they do not run SNAP
+or recompute/resample features.
+
+```bash
+sarpyx publish-timeseries \
+  --tiles /data/task/run/tiles \
+  --run-dir /data/task/run \
+  --dataset /data/task/02-GSLC \
+  --database /data/source-memberships/database.parquet \
+  --pairs /data/source-memberships/pairs.parquet \
+  --grid /data/grid/grid_10km.geojson \
+  --kind acquisition \
+  --product /data/input/product.SAFE \
+  --run-id task-run
+
+sarpyx verify-timeseries /data/task/02-GSLC
+```
+
+For a pair, use `--kind pair`, two ordered `--product` arguments (reference
+first, secondary second), and `--swath IW1` (or IW2/IW3). The same flags can be
+used through `python -m sarpyx.cli.main publish-timeseries`.
+
+The source membership tables remain read-only. Sarpyx collects SAFE/DIMAP
+metadata, applies source memberships, packages observation arrays and shared
+terrain, writes flat sidecars and indexes, and finalizes checksums under an
+exclusive publication lock. Strict verification detects missing, modified and
+unexpected files.
+
+**Successful publication removes this run's native tile copies.** Native tiles
+are retained if finalization fails. `--discard-intermediates` additionally
+removes generated DIMAP products inside that run, after successful publication.
+Inputs and shared caches are not removed. Use a fresh dataset root for
+incompatible processing/layout versions; publication is serialized but is not a
+multi-file transaction.
+
+The supported Python API returns an in-memory publication summary:
+
+```python
+from sarpyx.utils.timeseries_publication import PublicationOptions, publish
+
+summary = publish(PublicationOptions(
+    tiles="/data/task/run/tiles",
+    run_dir="/data/task/run",
+    dataset="/data/task/02-GSLC",
+    database="/data/source-memberships/database.parquet",
+    pairs="/data/source-memberships/pairs.parquet",
+    grid="/data/grid/grid_10km.geojson",
+    kind="acquisition",
+    product=("/data/input/product.SAFE",),
+    run_id="task-run",
+))
 ```
 
 ## Explicit Single-Product Pipeline
