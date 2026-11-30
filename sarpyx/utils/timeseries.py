@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 import zarr
 
-SCHEMA = "worldsar-timeseries-v2"
+SCHEMA = "worldsar-timeseries-v3"
 POL_RE = re.compile(r"(?:^|_)(HH|HV|VH|VV)(?:_|$)", re.I)
 IQ_RE = re.compile(r"^([iq])_(HH|HV|VH|VV)$", re.I)
 PAIR_RE = re.compile(r"^(i_ifg|q_ifg|phase_ifg|coh|coherence)_(.+)$", re.I)
@@ -238,9 +238,59 @@ def normalized_fields(group, kind):
     return fields, elevation, shape
 
 
+def terrain_track(attrs, metadata):
+    """Use source orbit/pass metadata, never series labels or filename guesses."""
+    source = attrs.get("source_metadata", {})
+    orbits = [source.get("REL_ORBIT")]
+    directions = [attrs.get("pass_direction")]
+    for row in metadata:
+        if row.get("section") != "summary" or row.get("role") != "acquisition":
+            continue
+        if row.get("field") == "relative_orbit":
+            orbits.append(row.get("numeric_value") or row.get("value"))
+        elif row.get("field") == "pass_direction":
+            directions.append(row.get("value"))
+    orbit_numbers = set()
+    for value in orbits:
+        if value is None:
+            continue
+        number = float(value)
+        if not number.is_integer() or not 1 <= number <= 175:
+            raise ValueError(f"Invalid Sentinel-1 relative orbit: {value}")
+        orbit_numbers.add(int(number))
+    aliases = {"ASC": "ASCENDING", "DESC": "DESCENDING",
+               "ASCENDING": "ASCENDING", "DESCENDING": "DESCENDING"}
+    passes = {aliases.get(str(value).strip().upper(), str(value).strip().upper())
+              for value in directions if value is not None}
+    if len(orbit_numbers) != 1 or len(passes) != 1 or not passes <= {"ASCENDING", "DESCENDING"}:
+        raise ValueError("Terrain requires unambiguous source relative orbit and pass direction")
+    return f"{passes.pop()}_R{orbit_numbers.pop():03d}"
+
+
+def shared_terrain(target, attrs, fields):
+    """First published full-cell terrain wins; retain its actual source grid."""
+    if not target.exists():
+        write_store(target, attrs, fields)
+        return
+    existing = zarr.open_group(str(target), mode="r")
+    # Accept repeat-pass origin/elevation differences, not a different DEM,
+    # cell, track, CRS, resolution, shape or raster orientation.
+    for key in ("schema", "kind", "cell_id", "grid_id", "track", "swath",
+                "epsg", "crs_wkt", "pixel_spacing", "shape", "dem_provenance",
+                "source_band_attributes"):
+        if existing.attrs.get(key) != attrs.get(key):
+            raise ValueError(f"Incompatible shared terrain {key}: {target}")
+    if any(existing.attrs["transform"][i] != attrs["transform"][i] for i in (0, 1, 3, 4)):
+        raise ValueError(f"Incompatible shared terrain pixel basis: {target}")
+    if np.any(fields["valid"][0] & ~existing["valid"][:]):
+        raise ValueError(f"Existing shared terrain lacks required valid DEM samples: {target}")
+
+
 def publish_tile(source, dataset, *, kind, identity, swath, grid_id,
                  acquisition_ids, metadata, processing):
     source, dataset = Path(source), Path(dataset)
+    if (dataset / "sar").exists():
+        raise ValueError("Legacy sar/ layout: use a fresh dataset root")
     for component in (identity, swath, grid_id):
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", component) or component in {".", ".."}:
             raise ValueError(f"Unsafe dataset path component: {component!r}")
@@ -278,28 +328,32 @@ def publish_tile(source, dataset, *, kind, identity, swath, grid_id,
         "acquisition_time": attrs.get("acquisition_time"),
         **spatial,
     }
-    data_root = dataset / "sar" / "S1"
+    data_root = dataset / "S1"
     target = data_root / ("pairs" if kind == "pair" else "acquisitions") / identity / swath / f"{cell}.zarr"
     sidecar = target.with_suffix(".parquet")
     attrs_out["metadata_ref"] = relative_asset(sidecar, dataset)
     if elevation is not None:
         data, dem_attrs = elevation
+        track = terrain_track(attrs, metadata)
         static_attrs = {"schema": SCHEMA, "kind": "static", "cell_id": cell,
                         "grid_id": grid_id, **spatial,
+                        "track": track, "swath": swath,
+                        "source_acquisition_id": acquisition_ids[0],
+                        "sampling_policy": "first_published_full_cell; repeat-pass origin/value differences accepted",
                         "dem_provenance": processing.get("dem", {}),
                         "source_band_attributes": dem_attrs}
         terrain_id = fingerprint(static_attrs, {"elevation": data})
         static_attrs["asset_id"] = terrain_id
-        terrain = data_root / "terrain" / terrain_id / f"{cell}.zarr"
+        terrain = data_root / "terrain" / track / swath / f"{cell}.zarr"
         static_fields = {
             "elevation": (data, ("y", "x"), {"unit": "m", **dem_attrs}),
             "valid": (_finite(data, dem_attrs), ("y", "x"), {}),
             **{k: v for k, v in fields.items() if k in {"x", "y"}},
         }
-        write_store(terrain, static_attrs, static_fields)
+        shared_terrain(terrain, static_attrs, static_fields)
         attrs_out["terrain_ref"] = relative_asset(terrain, dataset)
-    # The actual samples/metadata are part of the key, so reruns cannot
-    # overwrite different outputs or silently reuse an incompatible DEM grid.
+    # Observation samples/metadata remain immutable. Terrain sharing follows
+    # the explicit repeat-pass policy above, without moving observation pixels.
     field_metadata = {
         name: {"dimensions": dims, "attributes": field_attrs}
         for name, (_, dims, field_attrs) in fields.items()

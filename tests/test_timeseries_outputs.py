@@ -1,9 +1,9 @@
 """Tiny, offline unittest fixtures. No GPT, PBS, downloads or real SAR inputs."""
 from __future__ import annotations
 
-import argparse
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -29,6 +29,7 @@ from sarpyx.utils.timeseries_membership import MembershipIndex
 from sarpyx.utils.timeseries_integrity import (
     dataset_lock, verify_checksums, write_checksums,
 )
+from sarpyx.utils.timeseries_publication import PublicationOptions, publish
 
 REFERENCE = "S1A_IW_SLC__1SDV_20200101T000000_20200101T000025_000001"
 SECONDARY = "S1A_IW_SLC__1SDV_20200113T000000_20200113T000025_000002"
@@ -57,6 +58,7 @@ def native(path, pair=False, offset=0):
     root = zarr.create_group(str(path), zarr_format=3)
     root.attrs.update({
         "tile": "123U_456R", "pass_direction": "ASC", "mission": "S1A",
+        "source_metadata": {"REL_ORBIT": 123},
         "transform": [10., 0., 500000. + offset, 0., -10., 4600000.],
         "epsg": 32633, "polarizations": ["VV"],
         "acquisition_time": "2020-01-01T00:00:00Z",
@@ -116,8 +118,8 @@ class TimeseriesTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unlisted"):
             verify_checksums(dataset)
         (dataset / "extra").unlink()
-        script = Path(__file__).resolve().parents[2] / "scripts/verify_worldsar_dataset.py"
-        checked = subprocess.run([sys.executable, str(script), str(dataset)],
+        checked = subprocess.run([sys.executable, "-m", "sarpyx.cli.main",
+                                  "verify-timeseries", str(dataset)],
                                  capture_output=True, text=True, check=True)
         self.assertIn("Verified 1 files", checked.stdout)
         (dataset / "alias").symlink_to(content)
@@ -167,6 +169,8 @@ with dataset_lock(root):
 
     def test_pair_child_paths_use_parent_output_once(self):
         script = Path(__file__).resolve().parents[2] / "scripts/worldsar_process_timeseries_pair.sh"
+        if not script.exists():
+            self.skipTest("Optional outer WorldSAR worker integration")
         text = script.read_text()
         start = text.index('    INSAR_SUBSWATH="$swath" REQUIRED_CELL=""')
         end = text.index('      bash "$SCRIPT_DIR/worldsar_process_timeseries_pair.sh"', start)
@@ -236,6 +240,8 @@ with dataset_lock(root):
 
     def _validator(self):
         script = Path(__file__).resolve().parents[2] / "scripts" / "validate_worldsar_pair.py"
+        if not script.exists():
+            self.skipTest("Optional outer WorldSAR pair-validator integration")
         spec = importlib.util.spec_from_file_location("worldsar_pair_validation_fixture", script)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -358,6 +364,61 @@ with dataset_lock(root):
         self.assertNotIn("Intensity_VV", fields)
         self.assertEqual(elevation[0].shape, (3, 4))
 
+    def test_juan_three_look_features_survive_publication_and_verification(self):
+        from sarpyx.hooks.subap_features import SubapFeatureConfig
+        from sarpyx.hooks.worldsar import make_worldsar_zarr_tile_hook
+        from sarpyx.snapflow.tile_writers import TilePayload
+
+        rng = np.random.default_rng(43)
+        raw = {"i_IW1_VV": np.ones((9, 10), dtype=np.float32),
+               "q_IW1_VV": np.ones((9, 10), dtype=np.float32)}
+        for look in (1, 2, 3):
+            for part in ("i", "q"):
+                raw[f"{part}_IW1_VV_SA{look}"] = rng.normal(size=(9, 10)).astype(np.float32)
+        for windows in ((), (1, 3, 5)):
+            hook = make_worldsar_zarr_tile_hook(
+                REFERENCE, product_mode="S1TOPS",
+                subap_features=SubapFeatureConfig(enabled=True, window_size=5, window_sizes=windows),
+            )
+            result = hook(TilePayload(
+                tile_name="cell", output_path=self.root / "cell.zarr", arrays=raw,
+                abstract_attrs={"PASS": "ASCENDING"}, band_attrs={},
+                transform=(10, 0, 500000, 0, -10, 1000000),
+            ))
+            suffixes = [f"_W{window}" for window in windows] if windows else [""]
+            expected = {
+                f"{name}{suffix}"
+                for suffix in suffixes for name in (
+                    "subap_coherence_VV_gamma12", "subap_coherence_VV_gamma13",
+                    "subap_coherence_VV_gamma23", "subap_coherence_VV_gamma_mean",
+                    "subap_phase_diff_VV_pd12", "subap_phase_diff_VV_pd23",
+                    "subap_adjacent_phase_variance_VV",
+                )
+            }
+            self.assertEqual(set(result.root_attrs["subap_feature_bands"]), expected)
+            source = self.root / ("multi.zarr" if windows else "single.zarr")
+            native_group = zarr.create_group(str(source), zarr_format=3)
+            native_group.attrs.update(result.root_attrs)
+            bands = native_group.create_group("bands")
+            for name, data in result.arrays.items():
+                array = bands.create_array(name, data=data)
+                array.attrs.update(result.band_attrs[name])
+            dataset = self.root / ("multi-dataset" if windows else "single-dataset")
+            asset = publish_tile(
+                source, dataset, kind="acquisition", identity=REFERENCE, swath="IW1",
+                grid_id="test", acquisition_ids=[REFERENCE], metadata=[], processing={},
+            )
+            stored = load_observation(dataset, asset["uri"])["data"]
+            self.assertEqual(set(stored["features/subaperture"].keys()), expected)
+            for name in expected:
+                array = stored[f"features/subaperture/{name}"]
+                np.testing.assert_array_equal(array[0], result.arrays[name])
+                self.assertEqual(dict(array.attrs), result.band_attrs[name])
+                self.assertEqual(array.metadata.dimension_names, ("time", "y", "x"))
+            self.assertEqual(stored.attrs["transform"], list(result.transform))
+            write_checksums(dataset)
+            verify_checksums(dataset)
+
     def test_unknown_bands_fail_instead_of_silent_loss(self):
         group = native(self.root / "a.zarr")
         group["bands"].create_array("new_science_field", data=np.ones((3, 4)))
@@ -391,9 +452,12 @@ with dataset_lock(root):
         np.testing.assert_array_equal(group["x"][:], [500008.25, 500018.25, 500028.25, 500038.25])
         other = self.root / "b.zarr"
         native(other, offset=4.25)
-        self._publish(other, SECONDARY)
-        # Different sampling must not be falsely deduplicated or resampled.
-        self.assertEqual(len(list((self.root / "dataset").glob("sar/S1/terrain/*/*.zarr"))), 2)
+        other_asset = self._publish(other, SECONDARY)
+        # Repeat-pass origin differences are accepted without moving either raster.
+        self.assertEqual(len(list((self.root / "dataset").glob("S1/terrain/*/*/*.zarr"))), 1)
+        reused = load_observation(self.root / "dataset", other_asset["uri"])
+        self.assertEqual(reused["data"].attrs["transform"][2], 500004.25)
+        self.assertEqual(reused["terrain"].attrs["transform"][2], 500003.25)
 
     def test_static_deduplicated_across_acquisitions(self):
         a, b = self.root / "a.zarr", self.root / "b.zarr"
@@ -401,7 +465,96 @@ with dataset_lock(root):
         native(b)
         self._publish(a)
         self._publish(b, SECONDARY)
-        self.assertEqual(len(list((self.root / "dataset").glob("sar/S1/terrain/*/*.zarr"))), 1)
+        self.assertEqual(len(list((self.root / "dataset").glob("S1/terrain/*/*/*.zarr"))), 1)
+
+    def test_terrain_is_separated_by_track_pass_and_swath(self):
+        dataset = self.root / "dataset"
+        for index, (orbit, direction, swath) in enumerate((
+            (123, "ASC", "IW1"), (124, "ASC", "IW1"),
+            (123, "DESCENDING", "IW1"), (123, "ASCENDING", "IW2"),
+        )):
+            path = self.root / f"track-{index}.zarr"
+            group = native(path)
+            group.attrs["source_metadata"] = {"REL_ORBIT": orbit}
+            group.attrs["pass_direction"] = direction
+            asset = publish_tile(
+                path, dataset, kind="acquisition",
+                identity=REFERENCE if index in (0, 3) else f"other-{index}",
+                swath=swath, grid_id="grid-test", acquisition_ids=[REFERENCE],
+                metadata=[], processing={},
+            )
+            terrain = dataset / asset["terrain_uri"]
+            self.assertTrue(terrain.exists())
+            self.assertIn(f"/{swath}/", asset["terrain_uri"])
+            loaded = load_observation(dataset, asset["uri"])
+            self.assertEqual(loaded["terrain"].attrs["source_acquisition_id"], REFERENCE)
+        self.assertEqual(len(list(dataset.glob("S1/terrain/*/*/*.zarr"))), 4)
+        self.assertFalse((dataset / "sar").exists())
+
+    def test_shared_terrain_is_immutable_despite_repeat_pass_value_differences(self):
+        a, b = self.root / "a.zarr", self.root / "b.zarr"
+        native(a)
+        second = native(b, offset=2)
+        second["bands/elevation"][:] = 102
+        first = self._publish(a)
+        other = self._publish(b, SECONDARY)
+        self.assertEqual(first["terrain_uri"], other["terrain_uri"])
+        self.assertEqual(first["terrain_uri"], "S1/terrain/ASCENDING_R123/IW1/123U_456R.zarr")
+        loaded = load_observation(self.root / "dataset", other["uri"])
+        np.testing.assert_array_equal(loaded["terrain"]["elevation"][:], 100)
+        self.assertEqual(loaded["terrain"].attrs["source_acquisition_id"], REFERENCE)
+        rows = loaded["metadata"].to_pylist()
+        self.assertTrue(any(r["field"] == "terrain_ref" and r["value"] == first["terrain_uri"] for r in rows))
+        write_checksums(self.root / "dataset")
+        verify_checksums(self.root / "dataset")
+
+    def test_shared_terrain_rejects_missing_track_and_incompatible_dem(self):
+        a, b = self.root / "a.zarr", self.root / "b.zarr"
+        first = native(a)
+        first.attrs["source_metadata"] = {}
+        with self.assertRaisesRegex(ValueError, "relative orbit"):
+            self._publish(a)
+        first.attrs["source_metadata"] = {"REL_ORBIT": 123}
+        self._publish(a)
+        native(b)
+        with self.assertRaisesRegex(ValueError, "dem_provenance"):
+            publish_tile(
+                b, self.root / "dataset", kind="acquisition", identity=SECONDARY,
+                swath="IW1", grid_id="grid-test", acquisition_ids=[SECONDARY],
+                metadata=[], processing={"dem": {"name": "different"}},
+            )
+
+    def test_terrain_track_comes_from_source_metadata(self):
+        from sarpyx.utils.timeseries import terrain_track
+        rows = metadata_rows(REFERENCE, [("manifest.safe", ET.fromstring(
+            "<product><relativeOrbitNumber>45</relativeOrbitNumber>"
+            "<pass>DESCENDING</pass></product>"))])
+        self.assertEqual(terrain_track({}, rows), "DESCENDING_R045")
+        with self.assertRaisesRegex(ValueError, "unambiguous"):
+            terrain_track({"source_metadata": {"REL_ORBIT": 46}}, rows)
+
+    def test_shared_terrain_rejects_resolution_and_validity_mismatches(self):
+        a, b = self.root / "a.zarr", self.root / "b.zarr"
+        first = native(a)
+        first["bands/elevation"][0, 0] = np.nan
+        self._publish(a)
+        second = native(b)
+        with self.assertRaisesRegex(ValueError, "valid DEM samples"):
+            self._publish(b, SECONDARY)
+        second["bands/elevation"][0, 0] = np.nan
+        second.attrs["transform"] = [20., 0., 500000., 0., -10., 4600000.]
+        with self.assertRaisesRegex(ValueError, "pixel basis"):
+            self._publish(b, SECONDARY)
+
+    def test_old_sar_layout_is_rejected_without_modifying_it(self):
+        old = self.root / "dataset" / "sar"
+        old.mkdir(parents=True)
+        (old / "keep").write_text("old dataset")
+        source = self.root / "a.zarr"
+        native(source)
+        with self.assertRaisesRegex(ValueError, "Legacy"):
+            self._publish(source)
+        self.assertEqual((old / "keep").read_text(), "old dataset")
 
     def test_metadata_units_models_and_applied_orbits(self):
         root = ET.fromstring("""<MDElem name="Abstracted_Metadata">
@@ -485,10 +638,6 @@ with dataset_lock(root):
         self.assertTrue(current.params["pair_bands_only"])
 
     def test_publisher_end_to_end_tiny_fixture(self):
-        script = Path(__file__).resolve().parents[2] / "scripts" / "publish_worldsar_timeseries.py"
-        spec = importlib.util.spec_from_file_location("worldsar_publish_fixture", script)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
         product = self.root / f"{REFERENCE}.SAFE"
         (product / "annotation").mkdir(parents=True)
         (product / "annotation" / "s1-iw1-vv.xml").write_text(
@@ -508,13 +657,13 @@ with dataset_lock(root):
         (run / "keep.log").write_text("diagnostics")
         grid = self.root / "grid.geojson"
         grid.write_text("{}")
-        args = argparse.Namespace(
+        args = PublicationOptions(
             database=self.database, pairs=self.pairs,
             dataset=self.root / "dataset", run_dir=run, tiles=run / "tiles",
             product=[product], kind="acquisition", grid=grid, swath=None,
             use_esd=True, run_id="fixture", discard_intermediates=False,
         )
-        manifest = module.publish(args)
+        manifest = publish(args)
         self.assertEqual(manifest["assets"][0]["swath"], "IW1")
         self.assertFalse(tile.exists())
         self.assertFalse(outside.exists())
@@ -542,8 +691,22 @@ with dataset_lock(root):
         native(tile)
         args.run_id = "fixture-again"
         args.discard_intermediates = True
-        module.publish(args)
-        self.assertEqual(len(list(args.dataset.glob("sar/S1/acquisitions/*/IW1/*.zarr"))), 1)
+        # Exercise the package CLI outside both repository working directories.
+        # No outer publication script or SARPYX_SOURCE_ROOT is needed.
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+        env["SARPYX_SOURCE_ROOT"] = "/unused-external-checkout"
+        checked = subprocess.run(
+            [sys.executable, "-m", "sarpyx.cli.main", "publish-timeseries",
+             "--tiles", str(args.tiles), "--run-dir", str(args.run_dir),
+             "--dataset", str(args.dataset), "--database", str(args.database),
+             "--pairs", str(args.pairs), "--grid", str(args.grid),
+             "--kind", args.kind, "--product", str(product),
+             "--run-id", args.run_id, "--discard-intermediates"],
+            cwd=self.root, env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertIn("Published 1 normalized assets", checked.stdout)
+        self.assertEqual(len(list(args.dataset.glob("S1/acquisitions/*/IW1/*.zarr"))), 1)
         self.assertEqual(len(pq.read_table(args.dataset / "database.parquet")), 2)
         verify_checksums(args.dataset)
         self.assertFalse(dim.exists())
@@ -555,14 +718,10 @@ with dataset_lock(root):
             stream.write(b"corruption")
         native(tile)
         with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
-            module.publish(args)
+            publish(args)
         self.assertTrue(tile.exists())
 
     def test_failed_normalization_keeps_native_input(self):
-        script = Path(__file__).resolve().parents[2] / "scripts" / "publish_worldsar_timeseries.py"
-        spec = importlib.util.spec_from_file_location("worldsar_publish_failure_fixture", script)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
         product = self.root / f"{REFERENCE}.SAFE"
         (product / "annotation").mkdir(parents=True)
         (product / "annotation" / "iw1.xml").write_text("<product><radarFrequency>1</radarFrequency></product>")
@@ -572,22 +731,18 @@ with dataset_lock(root):
         group["bands"].create_array("unexpected", data=np.ones((3, 4)))
         grid = self.root / "grid.geojson"
         grid.write_text("{}")
-        args = argparse.Namespace(
+        args = PublicationOptions(
             database=self.database, pairs=self.pairs,
             dataset=self.root / "dataset", run_dir=run, tiles=run / "tiles",
             product=[product], kind="acquisition", grid=grid, swath=None,
             use_esd=True, run_id="fixture",
         )
         with self.assertRaisesRegex(ValueError, "Unclassified"):
-            module.publish(args)
+            publish(args)
         self.assertTrue(tile.exists())
         self.assertFalse((args.dataset / "runs").exists())
 
     def test_pair_publisher_end_to_end(self):
-        script = Path(__file__).resolve().parents[2] / "scripts" / "publish_worldsar_timeseries.py"
-        spec = importlib.util.spec_from_file_location("worldsar_pair_fixture", script)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
         products = []
         for identity in (REFERENCE, SECONDARY):
             product = self.root / f"{identity}.SAFE"
@@ -606,17 +761,17 @@ with dataset_lock(root):
           </MDElem></MDElem></Dataset_Sources></Dimap_Document>""")
         grid = self.root / "grid.geojson"
         grid.write_text("{}")
-        args = argparse.Namespace(
+        args = PublicationOptions(
             database=self.database, pairs=self.pairs,
             dataset=self.root / "dataset", run_dir=run, tiles=run / "tiles",
             product=products, kind="pair", grid=grid, swath="IW1",
             use_esd=True, run_id="fixture",
         )
-        manifest = module.publish(args)
+        manifest = publish(args)
         loaded = load_observation(args.dataset, manifest["assets"][0]["uri"])
         self.assertEqual(loaded["data"]["temporal_baseline"][0], 12 * 86400)
         self.assertTrue(manifest["assets"][0]["uri"].startswith(
-            f"sar/S1/pairs/{REFERENCE}__{SECONDARY}/IW1/123U_456R.zarr"))
+            f"S1/pairs/{REFERENCE}__{SECONDARY}/IW1/123U_456R.zarr"))
         self.assertNotIn("gslc", loaded["data"])
         baseline = section_records(loaded["metadata"].to_pylist(), "baselines", "pair_processing")[0]
         self.assertEqual(baseline["numeric_value"], 123.5)

@@ -37,6 +37,31 @@ def test_sentinel_recipes_apply_custom_pdec_window():
             assert pdec.params["window_size"] == 3
 
 
+def test_recipe_cli_shares_polarimetry_and_feature_window(monkeypatch, tmp_path):
+    from dataclasses import replace
+    from sarpyx.pipelines import runner
+
+    for target in ("s1_tops", "s1_strip"):
+        captured = {}
+
+        def fake_runner(*args, **kwargs):
+            captured.update(kwargs)
+
+        spec = replace(runner.BUILTIN_PIPELINES[target], runner=fake_runner)
+        monkeypatch.setitem(runner.BUILTIN_PIPELINES, target, spec)
+        runner.run_pipeline_target(
+            target, input_path=tmp_path / "input.SAFE", output_dir=tmp_path / target,
+            params={"sentinel_pdec_window_size": 3, "timeseries_output": True},
+        )
+        hook = captured["pre_write_hook"]
+        assert captured["sentinel_pdec_window_size"] == hook.subap_features.window_size == 3
+        assert hook.subap_features.enabled
+        assert hook.feature_halo == 1
+
+    pair_hook = runner._pre_write_hook(runner.BUILTIN_PIPELINES["s1_insar"], "input", "zarr")
+    assert not pair_hook.subap_features.enabled
+
+
 def test_sentinel_strip_pipeline_lists_fallback_bandmerge():
     steps = s1_strip.steps(sentinel_subap_decompositions=[5])
     assert [step.name for step in steps] == [
