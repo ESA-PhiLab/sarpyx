@@ -45,6 +45,10 @@ class PublicationOptions:
     use_esd: bool = True
     required_cell: tuple[str, ...] = ()
     discard_intermediates: bool = False
+    pair_aoi_wkt: str | None = None
+    pair_map_projection: str | None = None
+    snaphu_coherence_floor: float | None = None
+    unwrapped_resampling_method: str | None = None
 
     def __post_init__(self):
         if self.kind not in {"acquisition", "pair"}:
@@ -142,8 +146,13 @@ def _publish_locked(args):
     from sarpyx.pipelines.double_product import s1_insar
     from sarpyx.pipelines.single_product import s1_tops, s1_strip
     if args.kind == "pair":
+        params = {"aoi_wkt": args.pair_aoi_wkt, "snaphu_coherence_floor": args.snaphu_coherence_floor}
+        if args.pair_map_projection is not None:
+            params["map_projection"] = args.pair_map_projection
+        if args.unwrapped_resampling_method is not None:
+            params["unwrapped_resampling_method"] = args.unwrapped_resampling_method
         recipe = s1_insar.steps(timeseries_output=True, subswath=args.swath,
-                               use_esd=args.use_esd, mask_out_area_without_elevation=False)
+                                use_esd=args.use_esd, mask_out_area_without_elevation=False, **params)
     else:
         module = s1_tops if "_IW_" in ids[0] else s1_strip
         processing["pipeline"] = "s1_tops" if module is s1_tops else "s1_strip"

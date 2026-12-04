@@ -10,6 +10,7 @@ import h5py
 import pyproj
 
 from sarpyx.snapflow.dimap import get_data_dir_from_dim
+from sarpyx.snapflow.radar_coverage import SUPPORT_BAND, classify_support_window
 from sarpyx.snapflow.tile_writers import PreWriteHook, TilePayload, tile_output_path, write_tile_payloads
 from sarpyx.utils.worldsar_h5 import resolve_expected_band_names_from_dim_product
 
@@ -238,7 +239,8 @@ def _read_tile_payload_chunk(data_dir: Path, band_names: list[str], band_metadat
         metadata = band_metadata[band_name]
         with rasterio.open(raster_path) as src:
             for payload, window in zip(payloads, windows, strict=True):
-                data = src.read(1, window=window)
+                data = (classify_support_window(src, window) if band_name == SUPPORT_BAND
+                        else src.read(1, window=window))
                 payload.arrays[band_name] = data
                 payload.band_attrs[band_name] = _band_attrs(metadata, data)
                 if src.nodata is not None:

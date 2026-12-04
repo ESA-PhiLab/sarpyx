@@ -17,7 +17,11 @@ import zarr
 SCHEMA = "worldsar-timeseries-v3"
 POL_RE = re.compile(r"(?:^|_)(HH|HV|VH|VV)(?:_|$)", re.I)
 IQ_RE = re.compile(r"^([iq])_(HH|HV|VH|VV)$", re.I)
-PAIR_RE = re.compile(r"^(i_ifg|q_ifg|phase_ifg|coh|coherence)_(.+)$", re.I)
+PAIR_RE = re.compile(r"^(i_ifg|q_ifg|phase_ifg|coh|coherence|unw_phase_topo|unw_phase_defo)_(.+)$", re.I)
+UNWRAPPED_FIELDS = {
+    "unw_phase_topo": ("unwrapped_phase_topographic", "SNAPHU TOPO on the flat-earth-corrected interferogram"),
+    "unw_phase_defo": ("unwrapped_phase_deformation", "SNAPHU DEFO after DEM phase removal"),
+}
 
 
 def normalize_pair_band_name(name):
@@ -31,7 +35,7 @@ def normalize_pair_band_name(name):
 
 
 def pair_source_bands(names):
-    """Select complex IFG + coherence before TC, phase only as a fallback."""
+    """Select complex IFG (or wrapped phase), coherence and any unwrapped phase."""
     matched = {}
     for name in sorted(names):
         match = PAIR_RE.match(normalize_pair_band_name(name))
@@ -56,6 +60,7 @@ def pair_source_bands(names):
         else:
             raise ValueError(f"No complete interferogram for coherence {suffix}")
         selected.append(coherence)
+        selected.extend(parts[key] for key in UNWRAPPED_FIELDS if key in parts)
     if not selected:
         raise ValueError("No interferogram/coherence bands found")
     return selected
@@ -91,14 +96,18 @@ def sensing_time_ns(identity, fallback=None):
 def write_store(target, attrs, fields):
     """Idempotent immutable store; stage beside target, then rename."""
     target = Path(target)
+    for name, (data, _, field_attrs) in fields.items():
+        if data.dtype.kind in "fc" and not np.isfinite(data).all():
+            raise ValueError(f"Nonfinite samples in {target}/{name}")
+        json.dumps(field_attrs, allow_nan=False)
+    json.dumps(attrs, allow_nan=False)
     if target.exists():
         existing = zarr.open_group(str(target), mode="r")
         if dict(existing.attrs) != attrs:
             raise ValueError(f"Conflicting existing asset: {target}")
         for name, (data, dims, field_attrs) in fields.items():
             array = existing[name]
-            equal = (np.array_equal(array[:], data, equal_nan=True)
-                     if data.dtype.kind in "fc" else np.array_equal(array[:], data))
+            equal = np.array_equal(array[...], data)
             if (not equal or tuple(array.metadata.dimension_names) != tuple(dims)
                     or dict(array.attrs) != field_attrs):
                 raise ValueError(f"Conflicting or corrupted existing field: {target}/{name}")
@@ -121,8 +130,7 @@ def write_store(target, attrs, fields):
         # Read every field back before deleting any corresponding native tile.
         for name, (data, _, _) in fields.items():
             actual = group[name][...]
-            equal = np.array_equal(actual, data, equal_nan=True) if data.dtype.kind in "fc" else np.array_equal(actual, data)
-            if not equal:
+            if not np.array_equal(actual, data):
                 raise ValueError(f"Write verification failed: {name}")
         try:
             stage.rename(target)
@@ -147,8 +155,23 @@ def _finite(data, attrs):
     return valid
 
 
+def _encode_finite_fields(fields):
+    """Keep model inputs finite and record which samples were replaced."""
+    for name, (data, dims, attrs) in list(fields.items()):
+        if data.dtype.kind not in "fc":
+            continue
+        valid = np.isfinite(data)
+        if valid.all() and not name.startswith("unwrapped_phase_"):
+            continue
+        mask = f"validity/{name}"
+        fields[name] = (np.where(valid, data, 0), dims, {**attrs, "validity_mask": mask, "invalid_fill": 0})
+        fields[mask] = (valid, dims, {"description": f"Finite source samples in {name}; false means zero fill"})
+
+
 def normalized_fields(group, kind):
     """Return normalized arrays and optional elevation. Preserve feature names."""
+    from sarpyx.snapflow.radar_coverage import GAP_REASON, SUPPORT_BAND
+
     bands = group["bands"]
     names = set(bands.keys())
     shapes = {bands[name].shape for name in names}
@@ -157,6 +180,15 @@ def normalized_fields(group, kind):
     shape = next(iter(shapes))
     fields = {}
     elevation = None
+    if SUPPORT_BAND in names:
+        support = np.asarray(bands[SUPPORT_BAND][:])
+        if not np.isin(support, (1, 2)).all() or not (support == 1).any():
+            raise ValueError(f"{GAP_REASON}: cannot publish cell {group.attrs.get('tile')}")
+        fields["radar_sample_support"] = (
+            support == 1, ("y", "x"),
+            {"description": "Nearest original radar sample has nonzero finite I/Q in all processed polarizations"},
+        )
+        names.remove(SUPPORT_BAND)
     if kind == "pair":
         selected = pair_source_bands(names)
         by_pol = {}
@@ -187,6 +219,13 @@ def normalized_fields(group, kind):
         fields["coherence"] = (coherence, dims, {"unit": "1", "long_name": "pairwise interferometric coherence magnitude"})
         valid = np.isfinite(signal) & np.isfinite(coherence) & (coherence >= 0) & (coherence <= 1)
         fields["finite_support"] = (valid, dims, {"description": "Finite IFG and coherence in [0,1]; zero coherence is allowed, not a coverage mask"})
+        for key, (field, description) in UNWRAPPED_FIELDS.items():
+            available = [key in by_pol[pol] for pol in pols]
+            if any(available):
+                if not all(available):
+                    raise ValueError(f"Incomplete polarization coverage for {field}")
+                data = np.stack([by_pol[pol][key] for pol in pols])[None]
+                fields[field] = (data, dims, {"unit": "rad", "description": description})
     else:
         pairs = {}
         consumed = set()
@@ -300,6 +339,7 @@ def publish_tile(source, dataset, *, kind, identity, swath, grid_id,
     if not cell or not re.fullmatch(r"[A-Za-z0-9_.-]+", cell) or cell in {".", ".."}:
         raise ValueError(f"Unsafe cell ID: {cell!r}")
     fields, elevation, shape = normalized_fields(native, kind)
+    _encode_finite_fields(fields)
     time_attrs = {"units": "nanoseconds since 1970-01-01 00:00:00", "calendar": "proleptic_gregorian", "time_scale": "UTC"}
     if kind == "acquisition":
         fields["time"] = (np.array([sensing_time_ns(acquisition_ids[0], attrs.get("acquisition_time"))], dtype=np.int64), ("time",), time_attrs)
@@ -315,6 +355,8 @@ def publish_tile(source, dataset, *, kind, identity, swath, grid_id,
     spatial = {key: attrs[key] for key in ("epsg", "crs_wkt", "transform", "pixel_spacing") if key in attrs}
     spatial["shape"] = list(shape)
     a, b, c, d, e, f = map(float, transform)
+    if not np.isfinite([a, b, c, d, e, f]).all():
+        raise ValueError("Nonfinite source affine transform")
     # Coordinates describe original sampling; no snapping or resampling.
     if b == 0 and d == 0:
         fields["x"] = (c + (np.arange(shape[1]) + .5) * a, ("x",), {"unit": "m"})
@@ -345,9 +387,11 @@ def publish_tile(source, dataset, *, kind, identity, swath, grid_id,
         terrain_id = fingerprint(static_attrs, {"elevation": data})
         static_attrs["asset_id"] = terrain_id
         terrain = data_root / "terrain" / track / swath / f"{cell}.zarr"
+        valid = _finite(data, dem_attrs)
         static_fields = {
-            "elevation": (data, ("y", "x"), {"unit": "m", **dem_attrs}),
-            "valid": (_finite(data, dem_attrs), ("y", "x"), {}),
+            "elevation": (np.where(valid, data, 0), ("y", "x"),
+                          {"unit": "m", **dem_attrs, "validity_mask": "valid", "invalid_fill": 0}),
+            "valid": (valid, ("y", "x"), {}),
             **{k: v for k, v in fields.items() if k in {"x", "y"}},
         }
         shared_terrain(terrain, static_attrs, static_fields)

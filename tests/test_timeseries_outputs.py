@@ -18,9 +18,14 @@ import numpy as np
 import pyarrow.parquet as pq
 import pyarrow as pa
 import zarr
+from rasterio.io import MemoryFile
+from rasterio.transform import from_origin
+from rasterio.windows import Window
 
+from sarpyx.snapflow.radar_coverage import SUPPORT_BAND, classify_support_window
+from sarpyx.snapflow.tiling import _validate_tile_result
 from sarpyx.utils.timeseries import (
-    find_assets, load_observation, normalized_fields, pair_source_bands, publish_tile,
+    _encode_finite_fields, find_assets, load_observation, normalized_fields, pair_source_bands, publish_tile,
 )
 from sarpyx.utils.timeseries_metadata import (
     metadata_rows, processed_documents, product_id,
@@ -99,6 +104,42 @@ def snap_topo_names(swath="IW1", dates="19Jan2025_12Feb2025"):
 
 
 class TimeseriesTests(unittest.TestCase):
+    def test_radar_gap_at_cell_boundary_and_sparse_missing_sample(self):
+        support = np.ones((8, 8), dtype=np.uint8)
+        support[1:4, 3:6] = 0  # Only the last column intersects the requested window.
+        support[6, 6] = 0
+        with MemoryFile() as memory:
+            with memory.open(driver="GTiff", width=8, height=8, count=1, dtype="uint8",
+                             transform=from_origin(500000, 4600000, 10, 10)) as raster:
+                raster.write(support, 1)
+                gap = classify_support_window(raster, Window(5, 1, 3, 4))
+                sparse = classify_support_window(raster, Window(4, 5, 4, 3))
+        self.assertEqual(np.count_nonzero(gap == 0), 3)
+        self.assertEqual(np.count_nonzero(sparse == 2), 1)
+        for kind in ("pair", "acquisition"):
+            for label, classes in (("gap", gap), ("sparse", sparse)):
+                path = self.root / f"{kind}-{label}.zarr"
+                group = native(path, pair=kind == "pair")
+                bands = group["bands"]
+                band = "coh_VV_01Jan2020_13Jan2020" if kind == "pair" else "branch_feature_VV"
+                bands[band][0, 0] = np.nan
+                bands.create_array(SUPPORT_BAND, data=classes.T if label == "gap" else classes)
+                if label == "gap":
+                    with self.assertRaisesRegex(ValueError, "contiguous radar coverage gap"):
+                        normalized_fields(group, kind)
+                    result = _validate_tile_result(path.stem, path, "test")
+                    self.assertIn("contiguous radar coverage gap", result["reason"])
+                    self.assertFalse(path.exists())
+                else:
+                    self.assertEqual(_validate_tile_result(path.stem, path, "test")["status"], "success")
+                    fields, _, _ = normalized_fields(group, kind)
+                    _encode_finite_fields(fields)
+                    self.assertEqual(np.count_nonzero(~fields["radar_sample_support"][0]), 1)
+                    self.assertTrue(all(np.isfinite(data).all() for data, _, _ in fields.values()
+                                        if data.dtype.kind in "fc"))
+                    field = "coherence" if kind == "pair" else "features/subaperture/branch_feature_VV"
+                    self.assertFalse(fields[f"validity/{field}"][0].flat[0])
+
     def test_integrity_detects_modified_missing_and_extra_files(self):
         dataset = self.root / "integrity"
         dataset.mkdir()
@@ -247,6 +288,19 @@ with dataset_lock(root):
         spec.loader.exec_module(module)
         return module
 
+    def test_requested_pair_cell_reports_coverage_rejection(self):
+        validator = self._validator()
+        grid = self.root / "grid.geojson"
+        grid.touch()
+        manifest = self.root / "pair_cuts_report_SUCCESS.json"
+        manifest.write_text(json.dumps({
+            "tile_writer": "zarr", "cut_failed": False, "grid_path": str(grid),
+            "actual_tiles": ["good"], "expected_tiles": ["good"], "partial_tiles": ["black"],
+            "partial_tile_reasons": {"black": "contiguous radar coverage gap: 900 gap pixels"},
+        }))
+        with self.assertRaisesRegex(SystemExit, "black: contiguous radar coverage gap"):
+            validator.validate_tiles(self.root, str(grid), set(), ["black"])
+
     def test_validator_accepts_snap_srd_alias_and_checks_real_iq_signal(self):
         validator = self._validator()
         names = snap_topo_names()
@@ -261,6 +315,14 @@ with dataset_lock(root):
         validator.validate_pair_signal(group, self.root / "srd.zarr")
         fields, _, _ = normalized_fields(root, "pair")
         self.assertEqual(fields["interferogram"][0].shape, (1, 2, 3, 4))
+        coherence = next(name for name in names if name.startswith("coh_"))
+        suffix = validator.normalize_band_name(coherence).removeprefix("coh_")
+        unwrapped = f"Unw_Phase_TOPO_{suffix}"
+        group.create_array(unwrapped, data=np.full((3, 4), np.nan, dtype=np.float32))
+        with self.assertRaises(SystemExit):
+            validator.validate_pair_signal(group, self.root / "srd.zarr")
+        group[unwrapped][:] = 4
+        validator.validate_pair_signal(group, self.root / "srd.zarr")
         for name in group.keys():
             if name.startswith(("i_ifg_", "q_ifg_")):
                 group[name][:] = 0
@@ -276,6 +338,24 @@ with dataset_lock(root):
         self._validator().require_pair_bands(set(bands.keys()), "phase-only")
         fields, _, _ = normalized_fields(root, "pair")
         self.assertIn("wrapped_phase", fields)
+
+    def test_unwrapped_phase_fields_preserve_both_modes_and_polarizations(self):
+        root = zarr.create_group(str(self.root / "unwrapped.zarr"), zarr_format=3)
+        bands = root.create_group("bands")
+        for pol, offset in (("VH", 0), ("VV", 1)):
+            for prefix, value in (("i_ifg", 1), ("q_ifg", 2), ("coh", .5),
+                                  ("Unw_Phase_TOPO", 15 + offset), ("Unw_Phase_DEFO", -8 + offset)):
+                bands.create_array(f"{prefix}_{pol}_a_b", data=np.full((2, 2), value, dtype=np.float32))
+        fields, _, _ = normalized_fields(root, "pair")
+        for name, values in (("unwrapped_phase_topographic", [15, 16]),
+                             ("unwrapped_phase_deformation", [-8, -7])):
+            data, dims, attrs = fields[name]
+            self.assertEqual(dims, ("pair", "pol", "y", "x"))
+            self.assertEqual(attrs["unit"], "rad")
+            np.testing.assert_array_equal(data[0, :, 0, 0], values)
+        del bands["Unw_Phase_DEFO_VV_a_b"]
+        with self.assertRaisesRegex(ValueError, "Incomplete polarization coverage"):
+            normalized_fields(root, "pair")
 
     def test_pair_contract_and_zero_coherence(self):
         group = native(self.root / "pair.zarr", pair=True)
@@ -560,6 +640,7 @@ with dataset_lock(root):
         root = ET.fromstring("""<MDElem name="Abstracted_Metadata">
           <MDATTR name="radar_frequency" unit="MHz">5405</MDATTR>
           <MDATTR name="range_bandwidth" unit="MHz">50</MDATTR>
+          <MDATTR name="no_data">Infinity</MDATTR>
           <MDElem name="orbit_state_vectors"><MDElem name="orbit_vector1">
             <MDATTR name="orbit_vector_time">2020-01-01T00:00:00Z</MDATTR>
             <MDATTR name="x_pos">7000000</MDATTR><MDATTR name="y_pos">0</MDATTR>
@@ -578,6 +659,10 @@ with dataset_lock(root):
         self.assertEqual(orbit["orbit_kind"], "applied_snap")
         self.assertEqual(orbit["vy_m_s"], 7500)
         self.assertTrue(any("Doppler" in row["path"] for row in section_records(metadata, "fields")))
+        no_data = next(row for row in metadata if row["section"] == "fields"
+                       and row["path"].endswith("/no_data") and row["field"] == "value")
+        self.assertEqual(no_data["value"], "Infinity")
+        self.assertIsNone(no_data["numeric_value"])
         self.assertEqual(metadata, metadata_rows(REFERENCE, [("IW1/final.dim", root)]))
 
     def test_processed_metadata_in_isolated_tops_directory(self):
@@ -644,7 +729,8 @@ with dataset_lock(root):
             "<product><radarFrequency>5405000000</radarFrequency></product>")
         run = self.root / "run"
         tile = run / "tiles" / product.name / "IW1" / "cell.zarr"
-        native(tile)
+        observation = native(tile)
+        observation["bands/branch_feature_VV"][0, 0] = np.nan
         outside = tile.parent / "outside.zarr"
         native(outside).attrs["tile"] = "outside-cell"
         dim = run / "worldsar_tmp_fixture" / "IW1" / "final_TC.dim"
@@ -681,6 +767,11 @@ with dataset_lock(root):
             self.assertEqual(len(grouped), 1)
             self.assertEqual(grouped[0]["uri"], manifest["assets"][0]["uri"])
         metadata = load_observation(args.dataset, manifest["assets"][0]["uri"])["metadata"]
+        stored = zarr.open_group(args.dataset / manifest["assets"][0]["uri"], mode="r")
+        feature = stored["features/subaperture/branch_feature_VV"]
+        self.assertTrue(np.isfinite(feature[:]).all())
+        self.assertEqual(feature[0, 0, 0], 0)
+        self.assertFalse(stored[feature.attrs["validity_mask"]][0, 0, 0])
         rows = metadata.to_pylist()
         self.assertTrue(section_records(rows, "summary", "acquisition"))
         self.assertTrue(section_records(rows, "summary", "acquisition_processing"))
@@ -688,7 +779,8 @@ with dataset_lock(root):
         # Re-running reuses the same assets and index rows, without receipts.
         dim.parent.parent.rename(run / "worldsar_tmp_another_attempt")
         dim = run / "worldsar_tmp_another_attempt" / "IW1" / "final_TC.dim"
-        native(tile)
+        observation = native(tile)
+        observation["bands/branch_feature_VV"][0, 0] = np.nan
         args.run_id = "fixture-again"
         args.discard_intermediates = True
         # Exercise the package CLI outside both repository working directories.
@@ -752,7 +844,10 @@ with dataset_lock(root):
             products.append(product)
         run = self.root / "run"
         tile = run / "tiles" / "cell.zarr"
-        native(tile, pair=True)
+        pair = native(tile, pair=True)
+        unwrapped = np.ones((3, 4), dtype=np.float32)
+        unwrapped[0, :3] = [np.nan, np.inf, 0]
+        pair["bands"].create_array("Unw_Phase_DEFO_VV_01Jan2020_13Jan2020", data=unwrapped)
         dim = run / "pair" / "final_TOPO_TC.dim"
         dim.parent.mkdir(parents=True)
         dim.write_text("""<Dimap_Document><Dataset_Sources>
@@ -769,6 +864,11 @@ with dataset_lock(root):
         )
         manifest = publish(args)
         loaded = load_observation(args.dataset, manifest["assets"][0]["uri"])
+        phase = loaded["data"]["unwrapped_phase_deformation"]
+        self.assertTrue(np.isfinite(phase[:]).all())
+        np.testing.assert_array_equal(phase[0, 0, 0, :3], [0, 0, 0])
+        mask = loaded["data"][phase.attrs["validity_mask"]]
+        np.testing.assert_array_equal(mask[0, 0, 0, :3], [False, False, True])
         self.assertEqual(loaded["data"]["temporal_baseline"][0], 12 * 86400)
         self.assertTrue(manifest["assets"][0]["uri"].startswith(
             f"S1/pairs/{REFERENCE}__{SECONDARY}/IW1/123U_456R.zarr"))

@@ -236,7 +236,7 @@ def _run_tiling(
         elif status == "skipped":
             print(f"Skipped tile {result.get('tile', 'UNKNOWN')}: {result.get('reason', '?')}")
         elif status == "partial":
-            print(f"Partial tile {result.get('tile', 'UNKNOWN')}: {result.get('reason', '?')}")
+            print(f"WARNING: excluded tile {result.get('tile', 'UNKNOWN')}: {result.get('reason', '?')}")
         else:
             print(f"Failed tile {result.get('tile', 'UNKNOWN')}: {result.get('reason', '?')}")
     tiling_result = {

@@ -125,6 +125,7 @@ def test_insar_pipeline_declares_snapflow_v2_steps():
         "Deburst",
         "Interferogram",
         "TopoPhaseRemoval",
+        "SnaphuUnwrap",
         "TerrainCorrection",
         "WorldSARTiling",
     ]
@@ -132,8 +133,35 @@ def test_insar_pipeline_declares_snapflow_v2_steps():
     assert recipe[1].params["continue_on_fail"] is True
     assert recipe[3].params["continue_on_fail"] is True
     assert recipe[4].params["use_esd"] is False
-    assert recipe[-2].params["source_ref"] == "topo"
+    assert recipe[-3].params["topographic_ref"] == "ifg"
+    assert recipe[-3].params["source_ref"] == "topo"
+    assert recipe[-2].params["source_ref"] == "topo_with_unwrapped"
     assert recipe[-1].params["intermediate_ref"] == "terrain_corrected"
+
+
+def test_insar_aoi_applies_same_polygon_to_both_phase_inputs():
+    aoi = "POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))"
+    recipe = s1_insar.steps(aoi_wkt=aoi)
+    ifg, topo, unwrap = recipe[-5:-2]
+    assert ifg.params["geo_region"] == topo.params["geo_region"] == aoi
+    assert unwrap.params["topographic_ref"] == ifg.save_as
+    assert unwrap.params["source_ref"] == topo.save_as
+
+
+def test_snaphu_uses_one_tile_for_small_aois_and_limits_large_tiles():
+    from sarpyx.snapflow.snaphu import solver_grid
+
+    options = dict(single_tile=False, tile_size=3000, tile_overlap=160, max_single_tile_pixels=6_000_000)
+    assert solver_grid(1093, 4212, **options) == (1, 1)
+    assert solver_grid(1106, 4629, **options) == (1, 1)
+    assert solver_grid(2000, 3000, **options) == (1, 1)
+    assert solver_grid(2700, 2700, **options) == (2, 1)
+    for height, width in ((5000, 5000), (12_000, 24_000)):
+        rows, cols = solver_grid(height, width, **options)
+        tile_height = (height + (rows - 1) * 160 + rows - 1) // rows
+        tile_width = (width + (cols - 1) * 160 + cols - 1) // cols
+        assert max(tile_height, tile_width) <= 3000
+        assert tile_height * tile_width <= 6_000_000
 
 
 def test_declared_insar_runtime_executes_recipe(monkeypatch, tmp_path: Path):
@@ -173,13 +201,40 @@ def test_declared_insar_runtime_executes_recipe(monkeypatch, tmp_path: Path):
         def topo_phase_removal(self, **kwargs):
             return self._out("topo")
 
-        def terrain_correction(self, **kwargs):
+        def terrain_correction(self, output_name, **kwargs):
+            assert self.product.name == "unwrapped.dim"
+            assert output_name == "topo_TC"
+            assert kwargs["img_resampling_method"] == "BILINEAR_INTERPOLATION"
             return self._out("tc")
 
         def last_error_summary(self):
             return "failed"
 
     monkeypatch.setattr("sarpyx.snapflow.insar.GPT", FakeGPT)
+
+    def unwrap(gpt, source, mode, workdir, *, single_tile, tile_overlap, tile_size,
+               max_single_tile_pixels, coherence_floor):
+        assert not single_tile
+        assert coherence_floor is None
+        assert tile_overlap == 160
+        assert tile_size == 3000
+        assert max_single_tile_pixels == 6_000_000
+        calls.append((mode, source.name))
+        return {mode: workdir / f"{mode}.hdr"}
+
+    def merge(gpt, source, phases, workdir):
+        assert source.name == "topo.dim"
+        assert set(phases) == {"TOPO", "DEFO"}
+        return gpt._out("unwrapped")
+
+    def terrain_correct(gpt, source, params, create_gpt, *, phase_kernel):
+        assert phase_kernel == "BISINC_21_POINT_INTERPOLATION"
+        return gpt.terrain_correction(**params)
+
+    monkeypatch.setattr("sarpyx.snapflow.snaphu.snaphu_executable", lambda: "/fake/snaphu")
+    monkeypatch.setattr("sarpyx.snapflow.snaphu.unwrap", unwrap)
+    monkeypatch.setattr("sarpyx.snapflow.snaphu.merge_unwrapped", merge)
+    monkeypatch.setattr("sarpyx.snapflow.snaphu.terrain_correct_unwrapped", terrain_correct)
     master = tmp_path / "master.SAFE"
     slave = tmp_path / "slave.SAFE"
     master.mkdir()
@@ -189,7 +244,8 @@ def test_declared_insar_runtime_executes_recipe(monkeypatch, tmp_path: Path):
         master,
         slave,
         tmp_path / "out",
-        recipe=s1_insar.steps(subswath="IW2", selected_polarisations=["VV"], use_esd=False),
+        recipe=s1_insar.steps(subswath="IW2", selected_polarisations=["VV"], use_esd=False,
+                              unwrapped_resampling_method="BISINC_21_POINT_INTERPOLATION"),
         gpt_path="/fake/gpt",
     )
 
@@ -203,6 +259,11 @@ def test_declared_insar_runtime_executes_recipe(monkeypatch, tmp_path: Path):
         "deburst",
         "ifg",
         "topo",
+        "TOPO",
+        "DEFO",
+        "unwrapped",
         "tc",
     ]
+    assert ("TOPO", "ifg.dim") in calls
+    assert ("DEFO", "topo.dim") in calls
     assert ("coreg_kwargs", tmp_path / "out" / "master" / "orbit.dim", tmp_path / "out" / "slave" / "orbit.dim", False) in calls

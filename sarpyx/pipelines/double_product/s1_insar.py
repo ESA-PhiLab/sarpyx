@@ -26,13 +26,49 @@ def steps(
     mask_out_area_without_elevation: bool = True,
     nodata_value_at_sea: bool = False,
     timeseries_output: bool = False,
+    aoi_wkt: str | None = None,
+    snaphu_filter_alpha: float | None = None,
+    snaphu_coherence_floor: float | None = None,
+    snaphu_single_tile: bool = False,
+    snaphu_tile_overlap: int = 160,
+    snaphu_tile_size: int = 3000,
+    snaphu_max_single_tile_pixels: int = 6_000_000,
+    img_resampling_method: str = "BILINEAR_INTERPOLATION",
+    unwrapped_resampling_method: str = "BILINEAR_INTERPOLATION",
 ):
     """Build the recipe; disabling DEM masking requires land-coverage preflight.
 
     With verified land tiles, mask_out_area_without_elevation=False permits
     SNAP's EGM sea-level fallback for unpublished ocean cells. It is not itself
     an ocean classifier and must not be used to hide missing land DEM files.
+
+    Phase unwrapping requires SNAP's SnaphuExport operator and the SNAPHU
+    executable on PATH or configured via SNAPHU_EXECUTABLE.
+    For a cell time series, aoi_wkt can restrict unwrapping and terrain
+    correction to a buffered WGS84 polygon without changing radar sampling.
+    An optional Goldstein filter conditions the SNAPHU inputs only; published
+    wrapped interferograms and coherence still come from the original pair.
+    snaphu_single_tile solves the full window without internal solver boundaries.
+    By default SNAPHU solves the window in one tile up to 6 million radar
+    pixels. Larger windows use overlapping tiles, up to snaphu_tile_size per
+    axis and the same pixel budget per tile. The budget is configurable;
+    zero disables the preference for one tile and the per-tile pixel limit.
+    img_resampling_method selects the kernel for regular SAR bands;
+    unwrapped_resampling_method selects the phase kernel. With a SNAPHU
+    coherence floor, all bands use that kernel in ordinary terrain correction.
+    The floor changes solver weights only, and missing wrapped phase becomes
+    zero radians. Measured coherence and wrapped interferograms are preserved.
     """
+    if snaphu_filter_alpha is not None and not 0 < snaphu_filter_alpha <= 1:
+        raise ValueError("snaphu_filter_alpha must be in (0, 1]")
+    if snaphu_coherence_floor is not None and not 0 < snaphu_coherence_floor < 1:
+        raise ValueError("snaphu_coherence_floor must be in (0, 1)")
+    if not 0 < snaphu_tile_overlap < snaphu_tile_size:
+        raise ValueError("snaphu_tile_overlap must be positive and smaller than snaphu_tile_size")
+    if snaphu_max_single_tile_pixels != 0 and snaphu_max_single_tile_pixels < (snaphu_tile_overlap + 1)**2:
+        raise ValueError("snaphu_max_single_tile_pixels is too small for the requested overlap")
+    if unwrapped_resampling_method not in {"BILINEAR_INTERPOLATION", "BISINC_21_POINT_INTERPOLATION"}:
+        raise ValueError("Unwrapped phase resampling must be bilinear or bisinc21")
     split_params = {
         "subswath": subswath,
         "selected_polarisations": selected_polarisations,
@@ -43,7 +79,7 @@ def steps(
         "orbit_type": orbit_type,
         "continue_on_fail": orbit_continue_on_fail,
     }
-    return [
+    recipe = [
         PipelineStep(
             "TopsarSplit",
             {"source_ref": "master", "outdir": "master", **split_params},
@@ -91,16 +127,46 @@ def steps(
             {"source_ref": "ifg", "outdir": "pair", "dem_name": dem_name},
             "topo",
         ),
+    ]
+    topographic_ref, deformation_ref = "ifg", "topo"
+    if aoi_wkt is not None:
+        from shapely import wkt
+
+        aoi = wkt.loads(aoi_wkt)
+        if aoi.geom_type != "Polygon" or aoi.is_empty or not aoi.is_valid:
+            raise ValueError("aoi_wkt must be a valid, non-empty WGS84 polygon")
+        for ref in (topographic_ref, deformation_ref):
+            recipe.append(PipelineStep(
+                "Subset",
+                {"source_ref": ref, "outdir": "pair", "geo_region": aoi.wkt, "copy_metadata": True},
+                f"{ref}_aoi",
+            ))
+        topographic_ref, deformation_ref = "ifg_aoi", "topo_aoi"
+    return recipe + [
+        PipelineStep(
+            "SnaphuUnwrap",
+            {"source_ref": deformation_ref, "topographic_ref": topographic_ref, "outdir": "pair",
+             "filter_alpha": snaphu_filter_alpha, "coherence_floor": snaphu_coherence_floor,
+             "single_tile": snaphu_single_tile,
+             "tile_overlap": snaphu_tile_overlap, "tile_size": snaphu_tile_size,
+             "max_single_tile_pixels": snaphu_max_single_tile_pixels},
+            "topo_with_unwrapped",
+        ),
         PipelineStep(
             "TerrainCorrection",
             {
-                "source_ref": "topo",
+                "source_ref": "topo_with_unwrapped",
+                "output_name_ref": "topo",
                 "outdir": "pair",
                 "dem_name": dem_name,
                 "pixel_spacing_in_meter": pixel_spacing_in_meter,
                 "map_projection": map_projection,
                 "nodata_value_at_sea": nodata_value_at_sea,
-                **({"pair_bands_only": True, "save_dem": False,
+                "img_resampling_method": (img_resampling_method if snaphu_coherence_floor is None
+                                          else unwrapped_resampling_method),
+                "mask_aware_unwrapped": snaphu_coherence_floor is None,
+                "unwrapped_resampling_method": unwrapped_resampling_method,
+                 **({"pair_bands_only": True, "coverage_ref": topographic_ref, "save_dem": False,
                     "save_local_incidence_angle": False} if timeseries_output else {}),
             },
             "terrain_corrected",

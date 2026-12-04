@@ -11,7 +11,8 @@ from pathlib import Path
 import pyproj
 
 from sarpyx.snapflow.dimap import find_required, indent_xml, materialized_band_names, validate_same_dimensions
-from sarpyx.snapflow.gpt import run_gpt_op
+from sarpyx.snapflow.gpt import create_gpt_operator, run_gpt_op
+from sarpyx.snapflow.radar_coverage import SUPPORT_BAND, append_radar_support
 from sarpyx.snapflow.raster import _read_crs_wkt, _read_geotransform
 
 SUBAP_IQ_RE = re.compile(
@@ -53,6 +54,7 @@ def prepare_products_by_epsg(
                 params = dict(terrain_correction.get("params") or {})
                 params.pop("output_name", None)
                 params["map_projection"] = f"EPSG:{epsg}"
+                _ensure_radar_support(intermediate_product, terrain_correction, params, gpt_kwargs)
                 _ensure_subap_bands_terrain_corrected(source_product, intermediate_product, epsg, params, gpt_kwargs)
             products[epsg] = intermediate_product
             continue
@@ -86,16 +88,28 @@ def _terrain_correct_to_epsg(intermediate_product: Path, epsg: int, terrain_corr
     params["map_projection"] = f"EPSG:{epsg}"
     outdir = Path(terrain_correction.get("output_dir") or intermediate_product.parent) / "worldsar_tc_epsg"
     split_polarimetric = terrain_correction.get("split_polarimetric_resampling", False)
+    mask_aware_unwrapped = terrain_correction.get("mask_aware_unwrapped", False)
+    phase_kernel = terrain_correction.get("unwrapped_resampling_method", "BILINEAR_INTERPOLATION")
     # Do not reuse an old mixed-BISINC result for the new resampling policy.
-    tc_label = "TC_SPLIT" if split_polarimetric else "TC"
+    tc_label = f"TC_PHASE_MASK_{phase_kernel}" if mask_aware_unwrapped else "TC_SPLIT" if split_polarimetric else "TC"
     output_name = f"{source_product.stem}_{tc_label}_EPSG{epsg}"
     output_path = outdir / f"{output_name}.dim"
     if output_path.exists():
         print(f"Reusing WorldSAR EPSG:{epsg} Terrain-Correction intermediate: {output_path}")
+        _ensure_radar_support(output_path, terrain_correction, params, gpt_kwargs)
         _ensure_subap_bands_terrain_corrected(source_product, output_path, epsg, params, gpt_kwargs)
         return output_path
     print(f"Creating WorldSAR Terrain-Correction intermediate for EPSG:{epsg}: {source_product}")
-    if split_polarimetric:
+    if mask_aware_unwrapped:
+        from sarpyx.snapflow.snaphu import terrain_correct_unwrapped
+
+        def create_gpt(source, folder):
+            return create_gpt_operator(source, folder, "BEAM-DIMAP", **gpt_kwargs)
+
+        product = terrain_correct_unwrapped(create_gpt(source_product, outdir), source_product,
+                                            dict(params, output_name=output_name), create_gpt,
+                                            phase_kernel=phase_kernel)
+    elif split_polarimetric:
         from sarpyx.snapflow.terrain import run_split_terrain_correction
 
         product = run_split_terrain_correction(source_product, outdir, output_name, params, gpt_kwargs)
@@ -109,8 +123,16 @@ def _terrain_correct_to_epsg(intermediate_product: Path, epsg: int, terrain_corr
             **params,
             **gpt_kwargs,
         )
+    _ensure_radar_support(product, terrain_correction, params, gpt_kwargs)
     _ensure_subap_bands_terrain_corrected(source_product, product, epsg, params, gpt_kwargs)
     return product
+
+
+def _ensure_radar_support(target, terrain_correction, params, gpt_kwargs):
+    source = terrain_correction.get("coverage_source")
+    if source and SUPPORT_BAND not in materialized_band_names(target):
+        append_radar_support(Path(source), target, params, gpt_kwargs,
+                             pair=terrain_correction.get("coverage_pair", False))
 
 
 def _ensure_subap_bands_terrain_corrected(

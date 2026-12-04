@@ -8,6 +8,30 @@ from typing import Any
 import h5py
 import numpy as np
 
+from sarpyx.snapflow.radar_coverage import GAP_REASON, SUPPORT_BAND
+
+
+def _coverage_summary(support, band_count):
+    total = int(support.size)
+    gap = int(np.count_nonzero(support == 0))
+    sparse = int(np.count_nonzero(support == 2))
+    valid = int(np.count_nonzero(support == 1))
+    if valid + gap + sparse != total or not total:
+        return _empty_summary("invalid radar coverage classification")
+    ok = gap == 0 and valid > 0
+    return {
+        "band_count": band_count,
+        "total_pixels": total,
+        "valid_pixels": valid,
+        "nodata_pixels": gap + sparse,
+        "valid_fraction": valid / total,
+        "nodata_fraction": (gap + sparse) / total,
+        "radar_gap_pixels": gap,
+        "sparse_missing_radar_pixels": sparse,
+        "raster_data_ok": ok,
+        "raster_quality_reason": None if ok else f"{GAP_REASON}: {gap} gap pixels, {valid} supported pixels",
+    }
+
 
 def summarize_h5_raster_quality(tile_path: Path | str) -> dict[str, Any]:
     tile_path = Path(tile_path)
@@ -15,6 +39,8 @@ def summarize_h5_raster_quality(tile_path: Path | str) -> dict[str, Any]:
         bands_group = h5_file.get("bands")
         if not isinstance(bands_group, h5py.Group):
             return _empty_summary("missing /bands group")
+        if SUPPORT_BAND in bands_group:
+            return _coverage_summary(bands_group[SUPPORT_BAND][...], len(bands_group))
         arrays = [
             obj[...]
             for obj in bands_group.values()
@@ -79,6 +105,8 @@ def summarize_zarr_raster_quality(tile_path: Path | str) -> dict[str, Any]:
     bands_group = root.get("bands") if hasattr(root, "get") else None
     if bands_group is None:
         return _empty_summary("missing /bands group")
+    if SUPPORT_BAND in bands_group:
+        return _coverage_summary(bands_group[SUPPORT_BAND][:], len(bands_group))
     arrays = []
     for name in bands_group.keys():
         if root.attrs.get("product_mode") == "S1INSAR" and not name.lower().startswith(

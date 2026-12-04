@@ -169,9 +169,10 @@ def run_sentinel_tops_pipeline(
         sentinel_tc_source_band=sentinel_tc_source_band,
         sentinel_subap_decompositions=sentinel_subap_decompositions,
         sentinel_pdec_window_size=sentinel_pdec_window_size,
+        sentinel_swath=sentinel_swath,
+        sentinel_first_burst=sentinel_first_burst,
+        sentinel_last_burst=sentinel_last_burst,
     )
-    first_burst = sentinel_first_burst or s1_tops.DEFAULT_FIRST_BURST
-    last_burst = sentinel_last_burst or s1_tops.DEFAULT_LAST_BURST
     swath = sentinel_swath or s1_tops.DEFAULT_SWATH
     swaths = (swath,) if swath else s1_tops.DEFAULT_SWATHS
     results = {}
@@ -212,7 +213,7 @@ def run_sentinel_tops_pipeline(
             sw_ctx,
             PipelineStep(
                 "TopsarSplit",
-                {"subswath": swath, "first_burst_index": first_burst, "last_burst_index": last_burst},
+                {**recipe[0].params, "subswath": swath},
                 "split",
             ),
         )

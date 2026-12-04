@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Sequence
 from xml.etree.ElementTree import ParseError
 
@@ -193,18 +194,61 @@ def run_insar_step(ctx: InSARContext, step: PipelineStep):
         return _require(gpt.interferogram(**_clean_params(params)), gpt, "Interferogram")
     if step.name == "TopoPhaseRemoval":
         return _require(gpt.topo_phase_removal(**_clean_params(params)), gpt, "TopoPhaseRemoval")
+    if step.name == "SnaphuUnwrap":
+        from sarpyx.snapflow.snaphu import (
+            MAX_SINGLE_TILE_PIXELS, SOLVER_TILE_OVERLAP, SOLVER_TILE_SIZE, merge_unwrapped, unwrap,
+        )
+
+        deformation = Path(_source(ctx, source_ref))
+        topographic = Path(_source(ctx, params["topographic_ref"]))
+        filter_alpha = params.get("filter_alpha")
+        single_tile = params.get("single_tile", False)
+        with TemporaryDirectory(prefix="snaphu-", dir=gpt.outdir) as workdir:
+            workdir = Path(workdir)
+            phases = {}
+            for mode, source in (("TOPO", topographic), ("DEFO", deformation)):
+                solve_source = source
+                if filter_alpha is not None:
+                    filter_gpt = _gpt(ctx, source, workdir)
+                    solve_source = Path(_require(filter_gpt.goldstein_phase_filtering(
+                        alpha=filter_alpha, fft_size_string="32",
+                    ), filter_gpt, "GoldsteinPhaseFiltering"))
+                phases.update(unwrap(gpt, solve_source, mode, workdir, single_tile=single_tile,
+                                      coherence_floor=params.get("coherence_floor"),
+                                     tile_overlap=params.get("tile_overlap", SOLVER_TILE_OVERLAP),
+                                     tile_size=params.get("tile_size", SOLVER_TILE_SIZE),
+                                     max_single_tile_pixels=params.get("max_single_tile_pixels",
+                                                                       MAX_SINGLE_TILE_PIXELS)))
+            return merge_unwrapped(gpt, deformation, phases, workdir)
     if step.name == "Subset":
         return _require(gpt.subset(**_clean_params(params)), gpt, "Subset")
     if step.name == "TerrainCorrection":
+        coverage_ref = params.pop("coverage_ref", None)
+        mask_aware = params.pop("mask_aware_unwrapped", False)
+        phase_kernel = params.pop("unwrapped_resampling_method", "BILINEAR_INTERPOLATION")
+        output_name_ref = params.pop("output_name_ref", None)
+        if output_name_ref:
+            params["output_name"] = f"{Path(_source(ctx, output_name_ref)).stem}_TC"
         if params.pop("pair_bands_only", False):
             from sarpyx.utils.timeseries import pair_source_bands
 
             params["source_bands"] = pair_source_bands(_dimap_bands(Path(_source(ctx, source_ref))))
-        result = _require(gpt.terrain_correction(**_clean_params(params)), gpt, "Terrain-Correction")
+        if mask_aware:
+            from sarpyx.snapflow.snaphu import terrain_correct_unwrapped
+
+            result = terrain_correct_unwrapped(gpt, Path(_source(ctx, source_ref)), _clean_params(params),
+                                               lambda source, folder: _gpt(ctx, source, folder),
+                                               phase_kernel=phase_kernel)
+        else:
+            result = _require(gpt.terrain_correction(**_clean_params(params)), gpt, "Terrain-Correction")
         runs = ctx.metadata.setdefault("terrain_correction_runs", {})
         runs[str(Path(result))] = {
             "source_product": str(_source(ctx, source_ref)),
             "params": _clean_params(params),
+            "mask_aware_unwrapped": mask_aware,
+            "unwrapped_resampling_method": phase_kernel,
+            "coverage_source": str(_source(ctx, coverage_ref)) if coverage_ref else None,
+            "coverage_pair": bool(coverage_ref),
             "output_dir": str(ctx.outdir / outdir),
         }
         return result
@@ -248,7 +292,12 @@ def run_insar_pipeline(
     )
     ctx.saved.update({"master": ctx.master, "slave": ctx.slave})
     last_result = None
-    for step in recipe or s1_insar.steps():
+    recipe = recipe or s1_insar.steps()
+    if any(step.name == "SnaphuUnwrap" for step in recipe):
+        from sarpyx.snapflow.snaphu import snaphu_executable
+
+        snaphu_executable()
+    for step in recipe:
         result = run_insar_step(ctx, step)
         if result is not None:
             last_result = result
