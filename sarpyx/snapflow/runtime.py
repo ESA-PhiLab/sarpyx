@@ -247,6 +247,7 @@ def tops_complex_tc_band_names(dim_path: Path) -> list[str]:
 def step_terrain_correction(ctx: PipelineContext, **kwargs):
     kwargs = dict(kwargs)
     source_product = _op_result(ctx)
+    radar_coverage = kwargs.pop("radar_coverage", False)
     split_polarimetric = kwargs.pop("split_polarimetric_resampling", False)
     auto_tops_bands = kwargs.pop("ordered_tops_bands", False) and kwargs.get("source_bands") is None
     if auto_tops_bands:
@@ -286,6 +287,7 @@ def step_terrain_correction(ctx: PipelineContext, **kwargs):
         "params": dict(kwargs),
         "output_dir": str(ctx.output_dir),
         "split_polarimetric_resampling": split,
+        "coverage_source": str(source_product) if radar_coverage else None,
     }
     return result
 

@@ -17,6 +17,10 @@ def add_publication_arguments(parser):
     parser.add_argument("--kind", required=True, choices=("acquisition", "pair"))
     parser.add_argument("--product", required=True, type=Path, action="append")
     parser.add_argument("--swath")
+    parser.add_argument("--pair-aoi-wkt", help="WGS84 polygon used to subset the wrapped pair before SNAPHU")
+    parser.add_argument("--pair-map-projection", help="Projection used for pair terrain correction")
+    parser.add_argument("--snaphu-coherence-floor", type=float)
+    parser.add_argument("--unwrapped-resampling-method")
     parser.add_argument("--use-esd", type=lambda value: value.lower() in {"1", "true", "yes"}, default=True)
     parser.add_argument("--run-id", required=True)
     parser.add_argument("--discard-intermediates", action="store_true",
@@ -27,7 +31,7 @@ def run_publication(args):
     from sarpyx.utils.timeseries_publication import PublicationOptions, publish
 
     publish(PublicationOptions(**{
-        field.name: getattr(args, field.name) for field in fields(PublicationOptions)
+        field.name: getattr(args, field.name) for field in fields(PublicationOptions) if hasattr(args, field.name)
     }))
     return 0
 
@@ -37,11 +41,12 @@ def add_verification_arguments(parser):
 
 
 def run_verification(args):
-    from sarpyx.utils.timeseries_integrity import dataset_lock, verify_checksums
+    from sarpyx.utils.timeseries_integrity import dataset_lock, verify_checksums, verify_finite_samples
 
     with dataset_lock(args.dataset):
         count = verify_checksums(args.dataset)
-    print(f"Verified {count} files: no missing, modified or unexpected files")
+        arrays = verify_finite_samples(args.dataset)
+    print(f"Verified {count} files and {arrays} arrays: checksums match and numeric data are finite")
     return 0
 
 

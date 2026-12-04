@@ -17,6 +17,7 @@ Environment:
   GRID_PATH      Optional grid GeoJSON path
   GPT_PATH       Optional SNAP GPT executable path
   PARAMS         Space-separated NAME=VALUE items for --param
+  PAIR_AOI_WKT   Optional WGS84 polygon for Sentinel-1 InSAR radar subsetting
   EXTRA_ARGS     Extra arguments appended as a shell-style string
   ENV_PREFIX     Local conda environment prefix (default: <repo>/.conda/sarpyx)
   PYTHON         Python executable used to run the repo CLI
@@ -63,6 +64,7 @@ case "${mode}" in
     [[ -n "${master}" ]] || { echo "ERROR: MASTER is required for pair pipelines." >&2; exit 2; }
     [[ -n "${slave}" ]] || { echo "ERROR: SLAVE is required for pair pipelines." >&2; exit 2; }
     cmd+=(--master "${master}" --slave "${slave}")
+    if [[ -n "${PAIR_AOI_WKT:-}" ]]; then cmd+=(--param "aoi_wkt=${PAIR_AOI_WKT}"); fi
     ;;
 esac
 

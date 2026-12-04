@@ -12,6 +12,7 @@ import threading
 import warnings
 import zipfile
 from pathlib import Path
+from shlex import quote
 from typing import List, Optional, Union
 from urllib import request
 from xml.sax.saxutils import escape
@@ -244,7 +245,7 @@ class GPT:
             for name, value in parameters.items():
                 rendered = json.dumps(Path(value).as_posix() if isinstance(value, Path) else value)
                 self.current_cmd.append(f"-P{name}={rendered}")
-        self.current_cmd.append(graph_path.as_posix())
+        self.current_cmd.append(quote(graph_path.as_posix()))
 
         if self._execute_command():
             self.prod_path = output_path
@@ -3196,7 +3197,11 @@ class GPT:
             f'-PuseCoherenceMask={str(use_coherence_mask).lower()}',
             f'-PcoherenceThreshold={coherence_threshold}'
         ]
-        
+
+        for i, cmd_part in enumerate(self.current_cmd):
+            if cmd_part.startswith('-Ssource='):
+                self.current_cmd[i] = cmd_part.replace('-Ssource=', '-SsourceProduct=', 1)
+                break
         self.current_cmd.append(f'GoldsteinPhaseFiltering {" ".join(cmd_params)}')
         return self._call(suffix='GPHS', output_name=output_name)
 
