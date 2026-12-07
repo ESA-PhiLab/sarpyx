@@ -8,8 +8,9 @@ import sys
 from sarpyx.cli.pipeline import add_pipeline_arguments
 from sarpyx.cli.pipeline import run as run_pipeline
 from sarpyx.cli.timeseries import (
-    add_publication_arguments, add_verification_arguments,
-    run_publication, run_verification,
+    add_planning_arguments, add_publication_arguments,
+    add_verification_arguments, run_planning, run_publication,
+    run_verification,
 )
 from sarpyx.snapflow.parser import add_worldsar_arguments
 
@@ -37,6 +38,11 @@ def create_parser() -> argparse.ArgumentParser:
         "publish-timeseries", help="Publish validated WorldSAR tiles, metadata and indexes.")
     add_publication_arguments(publication)
     publication.set_defaults(func=run_publication)
+
+    planning = subparsers.add_parser(
+        "plan-timeseries", help="Resolve fixed-12 source memberships before workers launch.")
+    add_planning_arguments(planning)
+    planning.set_defaults(func=run_planning)
 
     verification = subparsers.add_parser(
         "verify-timeseries", help="Verify the complete WorldSAR dataset checksum inventory.")

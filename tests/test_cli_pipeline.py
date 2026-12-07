@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -118,7 +119,13 @@ def test_pipeline_cli_dispatches_builtin_double_product(monkeypatch, tmp_path: P
     assert captured["gpt_path"] == sys.executable
     assert captured["cache_size"] == "8G"
     assert captured["recipe"][0].params["subswath"] == "IW2"
-    assert captured["recipe"][4].params["use_esd"] is False
+    coregistration = next(
+        step for step in captured["recipe"] if step.name == "TopsarCoregistration"
+    )
+    assert coregistration.params["use_esd"] is False
+    assert [step.name for step in captured["recipe"][:6]].count("Calibration") == 2
+    assert captured["recipe"][2].params["output_complex"] is True
+    assert captured["recipe"][5].params["output_complex"] is True
     assert captured["recipe"][-1].name == "WorldSARTiling"
     assert captured["metadata"]["cuts_outdir"] == tmp_path / "out" / "tiles"
     assert captured["metadata"]["grid_path"] == tmp_path / "grid.geojson"
@@ -194,6 +201,112 @@ def test_insar_pipeline_with_grid_does_not_require_product_wkt(monkeypatch, tmp_
     assert captured["metadata"]["grid_path"] == grid
     assert captured["metadata"]["cuts_outdir"] == tmp_path / "cuts"
     assert captured["metadata"]["tile_writer"] == "zarr"
+
+
+def test_sequence_plan_supplies_recipe_resolution_and_runtime_grid(monkeypatch, tmp_path: Path):
+    master = tmp_path / "master.SAFE"
+    slave = tmp_path / "slave.SAFE"
+    master.mkdir()
+    slave.mkdir()
+    grid_path = tmp_path / "grid.geojson"
+    grid_path.write_text("{}")
+    plan = tmp_path / "sequence-plan.json"
+    plan.write_text(json.dumps({
+        "grid": {
+            "height": 1068, "width": 1068, "resolution_m": 20.0,
+            "lattice_origin_x_m": 0.0, "lattice_origin_y_m": 0.0,
+            "affine_convention": "GDAL pixel-edge, north-up",
+        },
+        "plans": [],
+    }))
+    captured = {}
+
+    def fake_run_insar_pipeline(master_path, slave_path, outdir, **kwargs):
+        captured["recipe"] = kwargs["recipe"]
+        captured["metadata"] = kwargs["metadata"]
+        return Path(outdir) / "pair" / "tc.dim"
+
+    monkeypatch.setattr(pipeline_runner, "run_insar_pipeline", fake_run_insar_pipeline)
+    monkeypatch.delenv("SEQUENCE_PLAN", raising=False)
+    pipeline_runner.run_pipeline_target(
+        "s1_insar",
+        master=master,
+        slave=slave,
+        output_dir=tmp_path / "out",
+        grid_path=grid_path,
+        cuts_outdir=tmp_path / "cuts",
+        params={"timeseries_output": True},
+        sequence_plan=plan,
+    )
+
+    terrain_correction = next(
+        step for step in captured["recipe"] if step.name == "TerrainCorrection"
+    )
+    assert terrain_correction.params["pixel_spacing_in_meter"] == 20.0
+    assert captured["metadata"]["timeseries_grid_settings"]["height"] == 1068
+    assert captured["metadata"]["timeseries_grid_settings"]["resolution_m"] == 20.0
+
+
+def test_timeseries_selection_and_cutter_receive_explicit_grid_settings():
+    from sarpyx.snapflow.raster import _timeseries_bbox
+    from sarpyx.snapflow.tile_selection import _grid_cell_rectangle
+    from sarpyx.snapflow.tiling import _timeseries_or_legacy_bbox
+
+    grid_settings = {
+        "height": 1068, "width": 1068, "resolution_m": 20.0,
+        "lattice_origin_x_m": 0.0, "lattice_origin_y_m": 0.0,
+        "affine_convention": "GDAL pixel-edge, north-up",
+    }
+    feature = {
+        "properties": {"name": "cell", "epsg": "EPSG:32633"},
+        "geometry": {"type": "Point", "coordinates": [15.0, 41.0]},
+    }
+
+    rectangle = _grid_cell_rectangle(
+        feature, timeseries_grid_settings=grid_settings,
+    )
+    xmin, ymin, xmax, ymax = _timeseries_bbox(
+        rectangle["BL"], 32633, grid_settings,
+    )
+    assert xmax - xmin == 1068 * 20.0
+    assert ymax - ymin == 1068 * 20.0
+    assert _timeseries_or_legacy_bbox(
+        rectangle, 32633, grid_settings,
+    ) == (xmin, ymin, xmax, ymax)
+
+
+def test_pipeline_without_sequence_plan_keeps_legacy_tiling(monkeypatch, tmp_path: Path):
+    from sarpyx.snapflow.tiling import _timeseries_or_legacy_bbox
+
+    master = tmp_path / "master.SAFE"
+    slave = tmp_path / "slave.SAFE"
+    master.mkdir()
+    slave.mkdir()
+    monkeypatch.setenv("SEQUENCE_PLAN", str(tmp_path / "stale-plan.json"))
+    feature = {
+        "properties": {"name": "cell", "epsg": "EPSG:32633"},
+        "geometry": {"type": "Point", "coordinates": [15.0, 41.0]},
+    }
+    captured = {}
+
+    def fake_run_insar_pipeline(master_path, slave_path, outdir, **kwargs):
+        captured["bbox"] = _timeseries_or_legacy_bbox(
+            {"BL": feature}, 32633,
+        )
+        captured["metadata"] = kwargs["metadata"]
+        return Path(outdir) / "pair" / "tc.dim"
+
+    monkeypatch.setattr(pipeline_runner, "run_insar_pipeline", fake_run_insar_pipeline)
+    pipeline_runner.run_pipeline_target(
+        "s1_insar", master=master, slave=slave,
+        output_dir=tmp_path / "out",
+    )
+
+    xmin, ymin, xmax, ymax = captured["bbox"]
+    assert xmax - xmin == 10000.0
+    assert ymax - ymin == 10000.0
+    assert "timeseries_grid_settings" not in captured["metadata"]
+    assert os.environ["SEQUENCE_PLAN"] == str(tmp_path / "stale-plan.json")
 
 
 def test_insar_pipeline_with_cuts_outdir_uses_default_grid(monkeypatch, tmp_path: Path):

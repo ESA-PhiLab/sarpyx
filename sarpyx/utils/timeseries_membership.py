@@ -11,6 +11,187 @@ import pyarrow.parquet as pq
 
 from sarpyx.utils.timeseries_metadata import product_id
 
+PLANNED_STEPS = 12
+
+
+def pair_graph(step_count=PLANNED_STEPS):
+    """Return the fixed union of first-reference and consecutive edges.
+
+    Edges are zero-based, ordered by (reference, secondary). Network membership
+    is derived from these endpoints.
+    """
+    if step_count != PLANNED_STEPS:
+        raise ValueError(f"Timeseries plans require exactly {PLANNED_STEPS} steps")
+    edges = sorted(
+        {(0, secondary) for secondary in range(1, step_count)}
+        | {(step, step + 1) for step in range(step_count - 1)}
+    )
+    result = [
+        {
+            "edge_index": index,
+            "reference_step": reference,
+            "secondary_step": secondary,
+        }
+        for index, (reference, secondary) in enumerate(edges)
+    ]
+    if len(result) != 21 or [(e["reference_step"], e["secondary_step"])
+                             for e in result].count((0, 1)) != 1:
+        raise AssertionError("Invalid fixed 12-step pair graph")
+    return result
+
+
+def plan_sequence(products, *, series_id, modality_id, cell_id, swath,
+                  grid):
+    """Validate and freeze a source-defined twelve-acquisition sequence.
+
+    Each item is a mapping with ``product_name`` and ``time``. Ordering is
+    preserved when supplied by source membership; callers without source order
+    must sort by UTC time and product identity before calling.
+    """
+    if not all((series_id, modality_id, cell_id, swath)):
+        raise ValueError("Source sequence keys are required")
+    products = list(products)
+    if len(products) != PLANNED_STEPS:
+        raise ValueError(f"Expected exactly {PLANNED_STEPS} planned products, got {len(products)}")
+    names = [product_id(row["product_name"]) for row in products]
+    if len(set(names)) != PLANNED_STEPS:
+        raise ValueError("A sequence must contain 12 distinct product identities")
+    times = [row.get("time") for row in products]
+    if any(value is None for value in times):
+        raise ValueError("Every planned product requires its expected sensing time")
+    identity = {
+        "series_id": str(series_id), "modality_id": str(modality_id),
+        "cell_id": str(cell_id), "swath": str(swath), "grid": dict(grid),
+    }
+    return {
+        **identity,
+        "products": [
+            {"step_index": index, "product_name": name, "time": times[index]}
+            for index, name in enumerate(names)
+        ],
+        "edges": pair_graph(),
+    }
+
+
+def plan_source_sequences(database, *, modality_id, grid, swaths=None,
+                          source_order=None):
+    """Resolve all fixed plans for a source modality before workers launch.
+
+    The source database remains read-only. When no explicit source order mapping
+    is supplied, products are sorted by UTC sensing time and then product ID.
+    """
+    columns = ["major_tom_id", "modality_id", "product_name", "datetime",
+               "acquisition_mode"]
+    if source_order is None:
+        source_order_column = next(
+            (name for name in ("sequence_order", "step_index", "sequence_index", "order")
+             if name in pq.read_schema(database).names),
+            None,
+        )
+    else:
+        source_order_column = None
+    if source_order_column:
+        columns.append(source_order_column)
+    table = pq.read_table(database, columns=columns, filters=[
+        ("modality", "=", "S1"), ("modality_id", "=", str(modality_id)),
+    ])
+    rows = table.to_pylist()
+    if not rows:
+        raise ValueError(f"No source memberships for modality {modality_id}")
+    series_id = str(modality_id).split("_", 1)[-1]
+    grouped = defaultdict(dict)
+    modes = defaultdict(set)
+    observed_order = {}
+    for row in rows:
+        cell = _safe(row["major_tom_id"])
+        modes[cell].add(str(row.get("acquisition_mode") or "").upper())
+        name = product_id(row["product_name"])
+        time = row["datetime"]
+        record = {"product_name": name, "time": time}
+        if source_order_column:
+            order = row.get(source_order_column)
+            if order is None:
+                raise ValueError(f"Missing explicit source order for {name}")
+            prior_order = observed_order.setdefault(name, order)
+            if prior_order != order:
+                raise ValueError(f"Conflicting source order for product {name}")
+        prior = grouped[cell].get(name)
+        if prior is not None and prior != record:
+            raise ValueError(f"Ambiguous source membership for {cell}/{name}")
+        grouped[cell][name] = record
+    plans = []
+    seen_ownership = set()
+    for cell in sorted(grouped):
+        if len(modes[cell]) != 1:
+            raise ValueError(f"Ambiguous acquisition mode for source cell {cell}")
+        products = list(grouped[cell].values())
+        if source_order is not None:
+            try:
+                products.sort(key=lambda product: source_order[product["product_name"]])
+            except KeyError as error:
+                raise ValueError(f"Missing explicit source order for {error.args[0]}") from error
+        elif source_order_column:
+            products.sort(key=lambda product: observed_order[product["product_name"]])
+            order_values = [observed_order[product["product_name"]] for product in products]
+            if len(set(order_values)) != len(order_values):
+                raise ValueError(f"Ambiguous source sequence order for {modality_id}/{cell}")
+        else:
+            products.sort(key=lambda product: (product["time"], product["product_name"]))
+        mode = next(iter(modes[cell]))
+        planned_swaths = swaths or (("IW1", "IW2", "IW3") if mode == "IW" else (mode,))
+        for swath in planned_swaths:
+            plan = plan_sequence(
+                products, series_id=series_id, modality_id=modality_id,
+                cell_id=cell, swath=swath, grid=grid,
+            )
+            for product in products:
+                owner = (product["product_name"], cell, swath)
+                if owner in seen_ownership:
+                    raise ValueError(f"Overlapping sequence ownership: {owner}")
+                seen_ownership.add(owner)
+            plans.append(plan)
+    return plans
+
+
+def plan_products_from_source(database, products, *, grid, swaths=None):
+    """Plan all source sequences covered by a complete task product list."""
+    identifiers = [product_id(value) for value in products]
+    if len(identifiers) != PLANNED_STEPS or len(set(identifiers)) != PLANNED_STEPS:
+        raise ValueError(f"Task input must contain exactly {PLANNED_STEPS} distinct products")
+    spellings = [item + suffix for item in identifiers
+                 for suffix in ("", ".SAFE", ".zip", ".SAFE.zip")]
+    rows = pq.read_table(
+        database, columns=["modality_id"],
+        filters=[("modality", "=", "S1"), ("product_name", "in", spellings)],
+    ).to_pylist()
+    modality_ids = sorted({row["modality_id"] for row in rows})
+    if not modality_ids:
+        raise ValueError("No task products have source memberships")
+    plans = []
+    ownership = {}
+    for modality_id in modality_ids:
+        for plan in plan_source_sequences(
+            database, modality_id=modality_id, grid=grid,
+            swaths=swaths,
+        ):
+            planned = [row["product_name"] for row in plan["products"]]
+            if set(planned) != set(identifiers):
+                raise ValueError(
+                    f"Task products do not match complete source series "
+                    f"{plan['series_id']}/{plan['cell_id']}/{plan['swath']}"
+                )
+            for product in planned:
+                owner = (product, plan["cell_id"], plan["swath"])
+                previous = ownership.setdefault(owner, (
+                    plan["series_id"], plan["modality_id"], plan["cell_id"], plan["swath"]))
+                if previous != (plan["series_id"], plan["modality_id"], plan["cell_id"], plan["swath"]):
+                    raise ValueError(f"Overlapping source sequence ownership: {owner}")
+            plans.append(plan)
+    if not plans:
+        raise ValueError("No complete sequence plans resolved from source memberships")
+    return plans
+
+
 SERIES_SCHEMA = pa.schema([
     *[(name, pa.string()) for name in (
         "cell_id", "swath", "kind", "observation_id", "asset_id", "uri",
@@ -20,6 +201,8 @@ SERIES_SCHEMA = pa.schema([
         "metadata_uri", "terrain_uri", "processing_fingerprint",
         "product_name", "master_product_name", "slave_product_name",
     )],
+    ("sequence_index", pa.int64()), ("step_index", pa.int64()),
+    ("edge_index", pa.int64()), ("terrain_sample_index", pa.int64()),
     ("height", pa.int64()), ("width", pa.int64()),
 ])
 

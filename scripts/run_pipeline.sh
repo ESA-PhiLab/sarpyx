@@ -15,6 +15,7 @@ Environment:
   OUTPUT         Output directory (default: outputs/make/$PIPELINE)
   CUTS_OUTDIR    Tile output directory (default: $OUTPUT/tiles)
   GRID_PATH      Optional grid GeoJSON path
+  SEQUENCE_PLAN  Optional frozen timeseries plan
   GPT_PATH       Optional SNAP GPT executable path
   PARAMS         Space-separated NAME=VALUE items for --param
   PAIR_AOI_WKT   Optional WGS84 polygon for Sentinel-1 InSAR radar subsetting
@@ -34,6 +35,7 @@ pipeline="${PIPELINE:-s1_tops}"
 output="${OUTPUT:-outputs/make/${pipeline}}"
 cuts_outdir="${CUTS_OUTDIR:-${output}/tiles}"
 grid_path="${GRID_PATH:-}"
+sequence_plan="${SEQUENCE_PLAN:-}"
 gpt_path="${GPT_PATH:-}"
 params="${PARAMS:-}"
 extra_args="${EXTRA_ARGS:-}"
@@ -70,6 +72,7 @@ esac
 
 [[ -n "${cuts_outdir}" ]] && cmd+=(--cuts-outdir "${cuts_outdir}")
 [[ -n "${grid_path}" ]] && cmd+=(--grid-path "${grid_path}")
+[[ -n "${sequence_plan}" ]] && cmd+=(--sequence-plan "${sequence_plan}")
 [[ -n "${gpt_path}" ]] && cmd+=(--gpt-path "${gpt_path}")
 
 for param in ${params}; do

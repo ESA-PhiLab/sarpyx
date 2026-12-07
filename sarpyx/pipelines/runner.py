@@ -84,18 +84,45 @@ def run_pipeline_target(
     snap_userdir=None,
     product_wkt=None,
     grid_path=None,
+    sequence_plan=None,
     cuts_outdir=None,
     tile_writer="zarr",
     keep_intermediate=True,
 ):
     spec = load_pipeline(target)
     params = dict(params or {})
+    timeseries_grid_settings = None
+    if sequence_plan is not None:
+        from sarpyx.utils.timeseries_grid import read_plan_grid
+
+        sequence_plan = Path(sequence_plan).expanduser().resolve(strict=True)
+        _, grid = read_plan_grid(sequence_plan)
+        if not params.get("timeseries_output"):
+            raise ValueError("--sequence-plan requires timeseries_output=true")
+        planned_resolution = float(grid["resolution_m"])
+        configured_resolution = params.get("timeseries_grid_resolution")
+        if (configured_resolution is not None
+                and float(configured_resolution) != planned_resolution):
+            raise ValueError(
+                "timeseries_grid_resolution conflicts with the frozen sequence plan"
+            )
+        params["timeseries_grid_resolution"] = planned_resolution
+        timeseries_grid_settings = grid
     output_dir = Path(output_dir).expanduser()
     output_dir.mkdir(parents=True, exist_ok=True)
     _configure_snap(gpt_path, snap_userdir)
     if spec.input_kind == "single":
-        return _run_single(spec, input_path, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer, keep_intermediate)
-    return _run_double(spec, master, slave, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer)
+        return _run_single(
+            spec, input_path, output_dir, params, gpt_memory,
+            gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt,
+            grid_path, cuts_outdir, tile_writer, keep_intermediate,
+            timeseries_grid_settings,
+        )
+    return _run_double(
+        spec, master, slave, output_dir, params, gpt_memory,
+        gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt,
+        grid_path, cuts_outdir, tile_writer, timeseries_grid_settings,
+    )
 
 
 def _configure_snap(gpt_path, snap_userdir) -> None:
@@ -112,7 +139,7 @@ def _resolve_grid_path(grid_path):
     return config.ensure_grid_file(default_grid, base_path)
 
 
-def _run_single(spec, input_path, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer, keep_intermediate):
+def _run_single(spec, input_path, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer, keep_intermediate, timeseries_grid_settings=None):
     if input_path is None:
         raise ValueError(f"Pipeline {spec.name!r} requires --input.")
     input_path = Path(input_path).expanduser()
@@ -136,19 +163,23 @@ def _run_single(spec, input_path, output_dir, params, gpt_memory, gpt_parallelis
             product_mode=spec.product_mode,
             tile_writer=tile_writer,
             keep_intermediate=keep_intermediate,
+            timeseries_grid_settings=timeseries_grid_settings,
             **params,
         )
     recipe = _recipe(spec.module, params)
     gpt_kwargs = dict(gpt_memory=gpt_memory, gpt_parallelism=gpt_parallelism, gpt_timeout=gpt_timeout, gpt_cache_size=gpt_cache_size)
     if grid_path is not None or cuts_requested:
         grid_path = _resolve_grid_path(grid_path)
-    metadata = _tiling_metadata(spec, product_wkt, grid_path, cuts_outdir, tile_writer)
+    metadata = _tiling_metadata(
+        spec, product_wkt, grid_path, cuts_outdir, tile_writer,
+        timeseries_grid_settings=timeseries_grid_settings,
+    )
     ctx = make_context(input_path, output_dir, getattr(spec.module, "OUTPUT_FORMAT", "BEAM-DIMAP"), gpt_kwargs, metadata=metadata)
     run_steps(ctx, recipe)
     return ctx.current_product
 
 
-def _run_double(spec, master, slave, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer):
+def _run_double(spec, master, slave, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer, timeseries_grid_settings=None):
     if master is None or slave is None:
         raise ValueError(f"Pipeline {spec.name!r} requires --master and --slave.")
     master_path = Path(master).expanduser()
@@ -175,6 +206,7 @@ def _run_double(spec, master, slave, output_dir, params, gpt_memory, gpt_paralle
             tile_writer,
             pre_write_hook=_pre_write_hook(spec, master_path, tile_writer),
             product_name=product_output_name(master_path),
+            timeseries_grid_settings=timeseries_grid_settings,
         ),
     )
 
@@ -186,7 +218,7 @@ def _recipe(module: ModuleType, params: dict[str, Any]):
     return steps(**params)
 
 
-def _tiling_metadata(spec, product_wkt, grid_path, cuts_outdir, tile_writer, pre_write_hook=None, product_name=None):
+def _tiling_metadata(spec, product_wkt, grid_path, cuts_outdir, tile_writer, pre_write_hook=None, product_name=None, timeseries_grid_settings=None):
     if grid_path is None or cuts_outdir is None:
         return {}
     product_mode = getattr(spec.module, "PRODUCT_MODE", spec.product_mode or "CUSTOM")
@@ -202,6 +234,8 @@ def _tiling_metadata(spec, product_wkt, grid_path, cuts_outdir, tile_writer, pre
         metadata["pre_write_hook"] = pre_write_hook
     if product_name is not None:
         metadata["product_name"] = product_name
+    if timeseries_grid_settings is not None:
+        metadata["timeseries_grid_settings"] = dict(timeseries_grid_settings)
     return metadata
 
 

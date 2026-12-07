@@ -73,11 +73,32 @@ def _feature_with_coords(template: dict, lon: float, lat: float) -> dict:
     return feature
 
 
-def _rectangle_from_bl_anchor(bl_feature: dict) -> dict:
-    from sarpyx.utils.geos import grid_cell_utm_bbox
+def _timeseries_bbox(
+    feature: dict,
+    epsg: int,
+    timeseries_grid_settings: dict | None = None,
+):
+    if timeseries_grid_settings is None:
+        from sarpyx.utils.geos import grid_cell_utm_bbox
+        return grid_cell_utm_bbox({"BL": feature}, epsg)
+    from sarpyx.utils.timeseries_grid import canonical_bbox
 
+    return canonical_bbox(
+        feature,
+        resolution=float(timeseries_grid_settings["resolution_m"]),
+        height=timeseries_grid_settings["height"],
+        width=timeseries_grid_settings["width"],
+    )
+
+
+def _rectangle_from_bl_anchor(
+    bl_feature: dict,
+    timeseries_grid_settings: dict | None = None,
+) -> dict:
     epsg = int(bl_feature["properties"]["epsg"].split(":")[1])
-    x_min, y_min, x_max, y_max = grid_cell_utm_bbox({"BL": bl_feature}, epsg)
+    x_min, y_min, x_max, y_max = _timeseries_bbox(
+        bl_feature, epsg, timeseries_grid_settings,
+    )
     transformer = pyproj.Transformer.from_crs(epsg, 4326, always_xy=True)
     bl_lon, bl_lat = transformer.transform(x_min, y_min)
     tl_lon, tl_lat = transformer.transform(x_min, y_max)
@@ -91,17 +112,34 @@ def _rectangle_from_bl_anchor(bl_feature: dict) -> dict:
     }
 
 
-def _fallback_rectangles_from_contained_points(contained: list[dict]) -> list[dict]:
-    return [_rectangle_from_bl_anchor(feature) for feature in contained]
+def _fallback_rectangles_from_contained_points(
+    contained: list[dict],
+    timeseries_grid_settings: dict | None = None,
+) -> list[dict]:
+    return [
+        _rectangle_from_bl_anchor(feature, timeseries_grid_settings)
+        for feature in contained
+    ]
 
 
-def _utm_bbox_to_pixel_region(utm_bbox: tuple, geotransform: tuple) -> str:
+def _utm_bbox_to_pixel_region(utm_bbox: tuple, geotransform: tuple, *, strict=True) -> str:
     x_min, y_min, x_max, y_max = utm_bbox
-    orig_x, px_w, _, orig_y, _, px_h = geotransform
-    col_start = int(round((x_min - orig_x) / px_w))
-    row_start = int(round((y_max - orig_y) / px_h))
-    width = int(round((x_max - x_min) / px_w))
-    height = int(round((y_max - y_min) / abs(px_h)))
+    orig_x, px_w, rot_x, orig_y, rot_y, px_h = map(float, geotransform)
+    if px_w <= 0 or px_h >= 0 or abs(rot_x) > 1e-10 or abs(rot_y) > 1e-10:
+        raise ValueError("Timeseries cuts require a north-up, non-rotated source raster")
+
+    def integer_pixel(value, label):
+        nearest = round(value)
+        if strict and abs(value - nearest) > 1e-7:
+            raise ValueError(f"{label} is not aligned to an integer source pixel: {value}")
+        return int(nearest) if strict else int(round(value))
+
+    col_start = integer_pixel((x_min - orig_x) / px_w, "Left bound")
+    row_start = integer_pixel((y_max - orig_y) / px_h, "Top bound")
+    width = integer_pixel((x_max - x_min) / px_w, "Width")
+    height = integer_pixel((y_min - y_max) / px_h, "Height")
+    if width <= 0 or height <= 0:
+        raise ValueError("Requested pixel region must have positive dimensions")
     return f"{col_start},{row_start},{width},{height}"
 
 
@@ -254,16 +292,27 @@ def _write_h5_subsets_from_dim_rectangles(dim_path: Path, rectangles: list[dict]
     return _write_tile_subsets_from_dim_rectangles(dim_path, rectangles, cuts_dir, tile_writer="h5")
 
 
-def _write_tile_subsets_from_dim_rectangles(dim_path: Path, rectangles: list[dict], cuts_dir: Path, tile_writer: str = "h5", pre_write_hook: PreWriteHook | None = None) -> set[Path]:
-    from sarpyx.utils.geos import grid_cell_utm_bbox
-
+def _write_tile_subsets_from_dim_rectangles(
+    dim_path: Path,
+    rectangles: list[dict],
+    cuts_dir: Path,
+    tile_writer: str = "h5",
+    pre_write_hook: PreWriteHook | None = None,
+    timeseries_grid_settings: dict | None = None,
+) -> set[Path]:
     geotransform = _read_geotransform(dim_path)
     raster_size = _read_raster_size(dim_path)
     subsets = []
     for rect in rectangles:
         tile_name = rect["BL"]["properties"]["name"]
         epsg = int(rect["BL"]["properties"]["epsg"].split(":")[1])
-        region = _utm_bbox_to_pixel_region(grid_cell_utm_bbox(rect, epsg), geotransform)
+        region = _utm_bbox_to_pixel_region(
+            _timeseries_bbox(
+                rect["BL"], epsg, timeseries_grid_settings,
+            ),
+            geotransform,
+            strict=timeseries_grid_settings is not None,
+        )
         if _pixel_region_is_within_bounds(region, raster_size):
             subsets.append((region, tile_output_path(cuts_dir, tile_name, tile_writer), tile_name))
     return set(_write_tile_subsets_from_dim(dim_path, subsets, tile_writer=tile_writer, pre_write_hook=pre_write_hook)) if subsets else set()

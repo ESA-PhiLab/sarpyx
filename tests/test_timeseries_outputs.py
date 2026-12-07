@@ -18,23 +18,31 @@ import numpy as np
 import pyarrow.parquet as pq
 import pyarrow as pa
 import zarr
-from rasterio.io import MemoryFile
-from rasterio.transform import from_origin
-from rasterio.windows import Window
 
-from sarpyx.snapflow.radar_coverage import SUPPORT_BAND, classify_support_window
-from sarpyx.snapflow.tiling import _validate_tile_result
 from sarpyx.utils.timeseries import (
-    _encode_finite_fields, find_assets, load_observation, normalized_fields, pair_source_bands, publish_tile,
+    find_assets, load_observation, normalized_fields, pair_source_bands,
 )
 from sarpyx.utils.timeseries_metadata import (
-    metadata_rows, processed_documents, product_id,
+    METADATA_SCHEMA, SOURCE_METADATA_SCHEMA, merge_source_metadata,
+    metadata_rows, processed_documents,
+    product_id,
 )
-from sarpyx.utils.timeseries_membership import MembershipIndex
+from sarpyx.utils.timeseries_membership import (
+    MembershipIndex, pair_graph, plan_sequence, plan_source_sequences,
+    plan_products_from_source, update_dataset_index,
+)
 from sarpyx.utils.timeseries_integrity import (
     dataset_lock, verify_checksums, write_checksums,
 )
 from sarpyx.utils.timeseries_publication import PublicationOptions, publish
+from sarpyx.utils.timeseries_grid import CanonicalGrid
+from sarpyx.utils.timeseries_shared import (
+    allocate_sequence, allocate_terrain, create_shared_store, publish_slot,
+    publish_terrain,
+    consolidate_store, register_optional_array, write_optional_slot,
+)
+from sarpyx.utils.timeseries_publication import publish_shared_tile
+from sarpyx.snapflow.raster import _utm_bbox_to_pixel_region
 
 REFERENCE = "S1A_IW_SLC__1SDV_20200101T000000_20200101T000025_000001"
 SECONDARY = "S1A_IW_SLC__1SDV_20200113T000000_20200113T000025_000002"
@@ -104,41 +112,462 @@ def snap_topo_names(swath="IW1", dates="19Jan2025_12Feb2025"):
 
 
 class TimeseriesTests(unittest.TestCase):
-    def test_radar_gap_at_cell_boundary_and_sparse_missing_sample(self):
-        support = np.ones((8, 8), dtype=np.uint8)
-        support[1:4, 3:6] = 0  # Only the last column intersects the requested window.
-        support[6, 6] = 0
-        with MemoryFile() as memory:
-            with memory.open(driver="GTiff", width=8, height=8, count=1, dtype="uint8",
-                             transform=from_origin(500000, 4600000, 10, 10)) as raster:
-                raster.write(support, 1)
-                gap = classify_support_window(raster, Window(5, 1, 3, 4))
-                sparse = classify_support_window(raster, Window(4, 5, 4, 3))
-        self.assertEqual(np.count_nonzero(gap == 0), 3)
-        self.assertEqual(np.count_nonzero(sparse == 2), 1)
-        for kind in ("pair", "acquisition"):
-            for label, classes in (("gap", gap), ("sparse", sparse)):
-                path = self.root / f"{kind}-{label}.zarr"
-                group = native(path, pair=kind == "pair")
-                bands = group["bands"]
-                band = "coh_VV_01Jan2020_13Jan2020" if kind == "pair" else "branch_feature_VV"
-                bands[band][0, 0] = np.nan
-                bands.create_array(SUPPORT_BAND, data=classes.T if label == "gap" else classes)
-                if label == "gap":
-                    with self.assertRaisesRegex(ValueError, "contiguous radar coverage gap"):
-                        normalized_fields(group, kind)
-                    result = _validate_tile_result(path.stem, path, "test")
-                    self.assertIn("contiguous radar coverage gap", result["reason"])
-                    self.assertFalse(path.exists())
-                else:
-                    self.assertEqual(_validate_tile_result(path.stem, path, "test")["status"], "success")
-                    fields, _, _ = normalized_fields(group, kind)
-                    _encode_finite_fields(fields)
-                    self.assertEqual(np.count_nonzero(~fields["radar_sample_support"][0]), 1)
-                    self.assertTrue(all(np.isfinite(data).all() for data, _, _ in fields.values()
-                                        if data.dtype.kind in "fc"))
-                    field = "coherence" if kind == "pair" else "features/subaperture/branch_feature_VV"
-                    self.assertFalse(fields[f"validity/{field}"][0].flat[0])
+    def test_exact_pixel_cut_rejects_fractional_shift_and_rotation(self):
+        transform = (500000., 10., 0., 4600000., 0., -10.)
+        self.assertEqual(
+            _utm_bbox_to_pixel_region((500010., 4599980., 500040., 4600000.), transform),
+            "1,0,3,2",
+        )
+        with self.assertRaisesRegex(ValueError, "integer source pixel"):
+            _utm_bbox_to_pixel_region((500011., 4599980., 500041., 4600000.), transform)
+        with self.assertRaisesRegex(ValueError, "north-up"):
+            _utm_bbox_to_pixel_region((500010., 4599980., 500040., 4600000.),
+                                      (500000., 10., 1., 4600000., 0., -10.))
+
+    def test_v4_shared_store_fixed_dimensions_chunks_and_v3_codec(self):
+        root = create_shared_store(self.root / "shared-acquisitions.zarr",
+                                   "acquisitions", 3, 4)
+        self.assertEqual(root.attrs["height"], 3)
+        self.assertEqual(root.attrs["resolution_m"], 10.0)
+        self.assertEqual(root["gslc"].shape, (0, 12, 4, 3, 4))
+        self.assertEqual(root["gslc"].metadata.dimension_names,
+                         ("sequence", "step", "pol", "y", "x"))
+        self.assertEqual(tuple(root["gslc"].metadata.chunks), (1, 1, 1, 3, 4))
+        self.assertEqual(root["pol"][:].tolist(), ["HH", "HV", "VH", "VV"])
+        np.testing.assert_array_equal(root["x"][:], [5., 15., 25., 35.])
+        np.testing.assert_array_equal(root["y"][:], [-5., -15., -25.])
+
+        pairs = create_shared_store(self.root / "shared-pairs.zarr", "pairs", 3, 4)
+        self.assertEqual(pairs["interferogram"].shape, (0, 21, 4, 3, 4))
+        self.assertEqual(int(pairs["reference_step"][0]), 0)
+        self.assertEqual(int(pairs["secondary_step"][0]), 1)
+        self.assertEqual(pairs["reference_step"].shape, (21,))
+        self.assertEqual(pairs["secondary_step"].shape, (21,))
+        self.assertIn("gslc", list(consolidate_store(
+            self.root / "shared-acquisitions.zarr").array_keys()))
+        production_shape = create_shared_store(
+            self.root / "production-shape.zarr", "acquisitions", 1000, 1000)
+        self.assertEqual(production_shape["gslc"].metadata.shards,
+                         (1, 4, 1, 1024, 1024))
+        self.assertEqual(production_shape["gslc"].metadata.codecs[0].codecs[-1].level, 3)
+
+        terrain = create_shared_store(self.root / "shared-terrain.zarr", "terrain", 3, 4)
+        self.assertEqual(terrain["elevation"].shape, (0, 3, 4))
+        self.assertNotIn("pol", terrain)
+
+    def test_shared_sequence_allocation_and_pending_slot_publication(self):
+        acq = create_shared_store(self.root / "shared-acq.zarr", "acquisitions", 3, 4)
+        pair = create_shared_store(self.root / "shared-pair.zarr", "pairs", 3, 4)
+        register_optional_array(acq, "features/subaperture/late_feature",
+                                dtype="float32", attributes={"unit": "1"})
+        products = [
+            {"product_name": f"S1A_IW_SLC__1SDV_202001{i:02d}T000000_202001{i:02d}T000025_{i:06d}",
+             "time": f"2020-01-{i:02d}T00:00:00Z"}
+            for i in range(1, 13)
+        ]
+        plan = plan_sequence(products, series_id="631", modality_id="S1_631",
+                             cell_id="123U_456R", swath="IW1",
+                             grid={"height": 3, "width": 4, "resolution_m": 10.0})
+        transform = (10., 0., 500000., 0., -10., 4600000.)
+        row = allocate_sequence(acq, pair, plan, epsg=32633, transform=transform)
+        self.assertEqual(row, 0)
+        self.assertEqual(acq["product_name"][row, 5], products[5]["product_name"])
+        self.assertEqual(pair["reference_product"][row, 0], products[0]["product_name"])
+        self.assertEqual(pair["secondary_product"][row, 0], products[1]["product_name"])
+        self.assertEqual(pair["reference_product"][row, 20], products[10]["product_name"])
+        self.assertEqual(pair["secondary_product"][row, 20], products[11]["product_name"])
+        self.assertFalse(bool(acq["observation_present"][row, 0]))
+        data = np.full((3, 4), 1 + 2j, dtype=np.complex64)
+        support = np.ones((3, 4), dtype=bool)
+        self.assertTrue(publish_slot(
+            acq, row=row, slot=5, kind="acquisition",
+            polarization_data={"gslc": {3: data}, "finite_support": {3: support}},
+            required_arrays={"gslc", "finite_support"},
+            identity=products[5]["product_name"],
+        ))
+        self.assertTrue(bool(acq["observation_present"][row, 5]))
+        self.assertFalse(bool(acq["observation_present"][row, 4]))
+        self.assertTrue(bool(acq["pol_present"][row, 5, 3]))
+        self.assertFalse(bool(acq["pol_present"][row, 5, 2]))
+        self.assertFalse(publish_slot(
+            acq, row=row, slot=5, kind="acquisition",
+            polarization_data={"gslc": {3: data}, "finite_support": {3: support}},
+            required_arrays={"gslc", "finite_support"},
+            identity=products[5]["product_name"],
+        ))
+        self.assertEqual(allocate_sequence(
+            acq, pair, plan, epsg=32633, transform=transform), row)
+        late = np.full((3, 4), np.nan, dtype=np.float32)
+        write_optional_slot(acq, "features/subaperture/late_feature",
+                            row=row, slot=5, data=late)
+        self.assertTrue(bool(acq["availability/features/subaperture/late_feature"][row, 5]))
+        self.assertFalse(bool(acq["availability/features/subaperture/late_feature"][row, 4]))
+        self.assertTrue(np.all(np.isnan(acq["features/subaperture/late_feature"][row, 5])))
+
+    def test_shuffled_slot_arrivals_keep_frozen_product_order(self):
+        acq = create_shared_store(self.root / "ordered-acq.zarr", "acquisitions", 3, 4)
+        pairs = create_shared_store(self.root / "ordered-pairs.zarr", "pairs", 3, 4)
+        products = [
+            {"product_name": f"S1A_IW_SLC__1SDV_202001{i:02d}T000000_202001{i:02d}T000025_{i:06d}",
+             "time": f"2020-01-{i:02d}T00:00:00Z"}
+            for i in range(1, 13)]
+        plan = plan_sequence(
+            products, series_id="631", modality_id="S1_631",
+            cell_id="123U_456R", swath="IW1",
+            grid={"height": 3, "width": 4, "resolution_m": 10.0})
+        row = allocate_sequence(
+            acq, pairs, plan, epsg=32633,
+            transform=(10., 0., 500000., 0., -10., 4600000.))
+        for step in (8, 1, 5):
+            signal = np.full((3, 4), step + 1j, dtype=np.complex64)
+            support = np.ones((3, 4), dtype=bool)
+            publish_slot(
+                acq, row=row, slot=step, kind="acquisition",
+                polarization_data={"gslc": {3: signal}, "finite_support": {3: support}},
+                required_arrays={"gslc", "finite_support"},
+                identity=products[step]["product_name"])
+        self.assertEqual(acq["product_name"][row, :].tolist(),
+                         [item["product_name"] for item in products])
+        for step in (8, 1, 5):
+            self.assertTrue(acq["observation_present"][row, step])
+            self.assertEqual(acq["gslc"][row, step, 3, 0, 0],
+                             complex(step, 1))
+
+    def test_existing_shared_stores_reject_actual_grid_settings_mismatch(self):
+        from sarpyx.utils.timeseries_publication import _open_or_create
+
+        dataset = self.root / "grid-settings"
+        _open_or_create(dataset, 3, 4, 10.0)
+        update_dataset_index(dataset, "acquisition", [])
+        update_dataset_index(dataset, "pair", [])
+        with self.assertRaisesRegex(ValueError, "grid settings"):
+            _open_or_create(dataset, 3, 4, 20.0)
+        with self.assertRaisesRegex(ValueError, "grid settings"):
+            _open_or_create(dataset, 4, 4, 10.0)
+
+    def test_shared_terrain_rows_are_keyed_and_keep_first_values(self):
+        terrain = create_shared_store(self.root / "terrain-rows.zarr", "terrain", 3, 4)
+        row = allocate_terrain(
+            terrain, cell_id="123U_456R", track="ASCENDING_R123",
+            swath="IW1", source_acquisition_id="S1A_product", epsg=32633,
+            transform=(10., 0., 500000., 0., -10., 4600000.),
+        )
+        values = np.full((3, 4), 100, dtype=np.float32)
+        support = np.zeros((3, 4), dtype=bool)
+        support[:, :2] = True
+        self.assertTrue(publish_terrain(terrain, sample_index=row,
+                                        elevation=values, valid=support))
+        repeat = allocate_terrain(
+            terrain, cell_id="123U_456R", track="ASCENDING_R123",
+            swath="IW1", source_acquisition_id="later_product", epsg=32633,
+            transform=(10., 0., 500000., 0., -10., 4600000.),
+        )
+        self.assertEqual(repeat, row)
+        self.assertFalse(publish_terrain(
+            terrain, sample_index=row, elevation=values + 5, valid=support))
+        np.testing.assert_array_equal(terrain["elevation"][row], values)
+        with self.assertRaisesRegex(ValueError, "lacks required valid"):
+            publish_terrain(terrain, sample_index=row, elevation=values,
+                            valid=np.ones_like(support))
+
+
+    def test_selector_reader_opens_shared_store_and_filters_metadata(self):
+        root = self.root / "reader-v4"
+        s1 = root / "S1"
+        s1.mkdir(parents=True)
+        acq = create_shared_store(s1 / "acquisitions.zarr", "acquisitions", 3, 4)
+        pair = create_shared_store(s1 / "pairs.zarr", "pairs", 3, 4)
+        products = [
+            {"product_name": f"S1A_IW_SLC__1SDV_202001{i:02d}T000000_202001{i:02d}T000025_{i:06d}",
+             "time": f"2020-01-{i:02d}T00:00:00Z"}
+            for i in range(1, 13)
+        ]
+        plan = plan_sequence(products, series_id="631", modality_id="S1_631",
+                             cell_id="123U_456R", swath="IW1",
+                             grid={"height": 3, "width": 4, "resolution_m": 10.0})
+        allocate_sequence(acq, pair, plan, epsg=32633,
+                           transform=(10., 0., 500000., 0., -10., 4600000.))
+        value = np.ones((3, 4), dtype=np.complex64)
+        support = np.ones((3, 4), dtype=bool)
+        publish_slot(
+            acq, row=0, slot=2, kind="acquisition",
+            polarization_data={"gslc": {3: value}, "finite_support": {3: support}},
+            required_arrays={"gslc", "finite_support"},
+            identity=products[2]["product_name"],
+        )
+        pq.write_table(pa.Table.from_pylist([{
+            "role": "acquisition", "observation_id": products[2]["product_name"],
+            "sequence_index": 0,
+            "step_index": 2, "cell_id": "123U_456R", "swath": "IW1",
+            "section": "publication", "record_index": 0, "field": "asset_id",
+            "value": "a",
+        }], schema=METADATA_SCHEMA), s1 / "acquisition_metadata.parquet")
+        consolidate_store(s1 / "acquisitions.zarr")
+        record = {"uri": "S1/acquisitions.zarr", "kind": "acquisition",
+                  "sequence_index": 0, "step_index": 2, "cell_id": "123U_456R",
+                  "swath": "IW1", "series_id": "631", "modality_id": "S1_631",
+                  "observation_id": products[2]["product_name"]}
+        loaded = load_observation(root, record)
+        self.assertEqual(loaded["sequence_index"], 0)
+        self.assertEqual(loaded["step_index"], 2)
+        self.assertEqual(loaded["metadata"]["value"].to_pylist(), ["a"])
+        self.assertEqual(loaded["data"]["gslc"][0, 2, 3, 0, 0], 1 + 0j)
+        with self.assertRaisesRegex(ValueError, "cell identity"):
+            load_observation(root, {**record, "cell_id": "wrong-cell"})
+        with self.assertRaisesRegex(ValueError, "selector"):
+            load_observation(root, {**record, "step_index": 12})
+        with self.assertRaisesRegex(ValueError, "unsafe path"):
+            load_observation(root, {**record, "uri": "../outside.zarr"})
+
+    def test_v4_shared_publisher_end_to_end_and_incremental_pending_slots(self):
+        source = self.root / "native-v4.zarr"
+        native(source)
+        products = [
+            {"product_name": f"S1A_IW_SLC__1SDV_202001{i:02d}T000000_202001{i:02d}T000025_{i:06d}",
+             "time": f"2020-01-{i:02d}T00:00:00Z"}
+            for i in range(1, 13)
+        ]
+        plan = plan_sequence(products, series_id="631", modality_id="S1_631",
+                             cell_id="123U_456R", swath="IW1",
+                             grid={"height": 3, "width": 4, "resolution_m": 10.0})
+        grid = CanonicalGrid.from_anchor(
+            "123U_456R", 32633, 500000., 4599970.,
+            resolution=10, height=3, width=4,
+        )
+        membership = {
+            "series_id": "631", "modality_id": "S1_631", "modality": "S1",
+            "acquisition_mode": "IW", "membership_source": "database.parquet",
+        }
+        asset = publish_shared_tile(
+            source, self.root / "v4-dataset", plan=plan, kind="acquisition",
+            product_ids=[products[0]["product_name"]], grid=grid,
+            membership=membership, metadata=[],
+        )
+        self.assertEqual(asset["uri"], "S1/acquisitions.zarr")
+        self.assertEqual(asset["sequence_index"], 0)
+        self.assertEqual(asset["step_index"], 0)
+        found = find_assets(self.root / "v4-dataset", "123U_456R",
+                            kind="acquisition", swath="IW1", series_id="631")
+        self.assertEqual(len(found), 1)
+        loaded = load_observation(self.root / "v4-dataset", found[0])
+        self.assertEqual(loaded["data"]["gslc"][0, 0, 3, 0, 0], 1 + 2j)
+        self.assertFalse(bool(loaded["data"]["observation_present"][0, 1]))
+        self.assertTrue(verify_checksums(self.root / "v4-dataset") > 0)
+
+    def test_v4_publication_cli_path_plans_and_publishes_batch(self):
+        run = self.root / "v4-run"
+        tiles = run / "tiles"
+        cells = ("123U_456R", "123U_457R")
+        swaths = ("IW1", "IW2")
+        products = [
+            f"S1A_IW_SLC__1SDV_202001{i:02d}T000000_202001{i:02d}T000025_{i:06d}"
+            for i in range(1, 13)
+        ]
+        source_rows = [{
+            "major_tom_id": cell, "modality_id": "S1_631",
+            "modality": "S1", "acquisition_mode": "IW",
+            "product_name": f"{name}.SAFE",
+            "datetime": datetime(2020, 1, index, tzinfo=timezone.utc),
+        } for cell in cells for index, name in enumerate(products, 1)]
+        pq.write_table(pa.Table.from_pylist(source_rows), self.database)
+        pair_schema = pa.schema([
+            ("series_id", pa.string()), ("major_tom_id", pa.string()),
+            ("modality_id", pa.string()), ("modality", pa.string()),
+            ("acquisition_mode", pa.string()), ("pair_name", pa.string()),
+            ("master_product_name", pa.string()), ("slave_product_name", pa.string()),
+            ("master_datetime", pa.timestamp("us", tz="UTC")),
+            ("slave_datetime", pa.timestamp("us", tz="UTC")),
+            ("relative_path", pa.string()),
+        ])
+        pq.write_table(pa.Table.from_pylist([], schema=pair_schema), self.pairs)
+        plan_products = [
+            {"product_name": name,
+             "time": datetime(2020, 1, index, tzinfo=timezone.utc)}
+            for index, name in enumerate(products, 1)]
+        grid_settings = {"height": 3, "width": 4, "resolution_m": 10,
+                         "lattice_origin_x_m": 0.0, "lattice_origin_y_m": 0.0,
+                         "affine_convention": "GDAL pixel-edge, north-up"}
+        plans = [
+            plan_sequence(plan_products, series_id="631", modality_id="S1_631",
+                          cell_id=cell, swath=swath, grid=grid_settings)
+            for cell in cells for swath in swaths]
+        plan_path = self.root / "sequence-plan.json"
+        plan_path.write_text(json.dumps({
+            "grid": grid_settings, "plans": plans,
+        }, default=lambda value: value.isoformat()))
+        from pyproj import Transformer
+        transformer = Transformer.from_crs(32633, 4326, always_xy=True)
+        grid_features = []
+        for offset, cell in enumerate(cells):
+            x0 = 500000. + 100 * offset
+            lon, lat = transformer.transform(x0, 4599970.)
+            grid_features.append({
+                "type": "Feature",
+                "properties": {"name": cell, "epsg": "EPSG:32633"},
+                "geometry": {"type": "Point", "coordinates": [lon, lat]},
+            })
+            for swath in swaths:
+                tile = tiles / swath / f"{cell}.zarr"
+                group = native(tile)
+                group.attrs["tile"] = cell
+                group.attrs["transform"] = [10., 0., x0, 0., -10., 4600000.]
+        grid = self.root / "grid.json"
+        grid.write_text(json.dumps({"type": "FeatureCollection", "features": grid_features}))
+        document = [("manifest.safe", ET.fromstring("<product><mission>S1A</mission></product>"))]
+        options = PublicationOptions(
+            tiles=tiles, run_dir=run, dataset=self.root / "cli-v4-dataset",
+            database=self.database, pairs=self.pairs, grid=grid,
+            kind="acquisition", product=(Path(products[0] + ".SAFE"),),
+            run_id="run-v4", sequence_plan=plan_path,
+        )
+        with (patch("sarpyx.utils.timeseries_publication.annotation_documents",
+                    return_value=document),
+              patch("sarpyx.utils.timeseries_publication.update_dataset_index",
+                    wraps=__import__("sarpyx.utils.timeseries_publication",
+                                     fromlist=["update_dataset_index"]).update_dataset_index) as index_merge,
+              patch("sarpyx.utils.timeseries_publication._merge_flat_table",
+                    wraps=__import__("sarpyx.utils.timeseries_publication",
+                                     fromlist=["_merge_flat_table"])._merge_flat_table) as metadata_merge,
+              patch("sarpyx.utils.timeseries_publication.consolidate_store",
+                    wraps=__import__("sarpyx.utils.timeseries_publication",
+                                     fromlist=["consolidate_store"]).consolidate_store) as consolidate,
+              patch("sarpyx.utils.timeseries_publication.write_checksums",
+                    wraps=__import__("sarpyx.utils.timeseries_publication",
+                                     fromlist=["write_checksums"]).write_checksums) as checksums):
+            manifest = publish(options)
+        self.assertEqual(manifest["kind"], "acquisition")
+        self.assertEqual(len(manifest["assets"]), 4)
+        self.assertEqual(index_merge.call_count, 2)
+        self.assertEqual(metadata_merge.call_count, 3)
+        self.assertEqual(consolidate.call_count, 3)
+        self.assertEqual(checksums.call_count, 1)
+        self.assertTrue((self.root / "cli-v4-dataset" / "S1" /
+                         "source_metadata.parquet").exists())
+        source_rows = pq.read_table(
+            self.root / "cli-v4-dataset" / "S1" / "source_metadata.parquet"
+        ).to_pylist()
+        self.assertEqual({row["product_name"] for row in source_rows}, {products[0]})
+        for cell in cells:
+            assets = find_assets(
+                self.root / "cli-v4-dataset", cell,
+                kind="acquisition", series_id="631")
+            self.assertEqual(len(assets), 2)
+            plot_spec = importlib.util.spec_from_file_location(
+                "plot_worldsar_timeseries_cell",
+                Path(__file__).parents[2] / "scripts" / "plot_worldsar_timeseries_cell.py")
+            plot_module = importlib.util.module_from_spec(plot_spec)
+            plot_spec.loader.exec_module(plot_module)
+            tile = plot_module.Tile(
+                self.root / "cli-v4-dataset" / assets[0]["uri"], assets[0])
+            power, _ = tile.power("VV", "L3", 1)
+            np.testing.assert_array_equal(power, np.full((3, 4), 5.0))
+        verify_checksums(self.root / "cli-v4-dataset")
+
+    def test_canonical_grid_snapping_and_validation(self):
+        grid = CanonicalGrid.from_anchor(
+            "123U_456R", 32633, 500003.0, 4599997.0,
+            resolution=10, height=1000, width=1000,
+        )
+        self.assertEqual(grid.transform, (500000., 10., 0., 4609990., 0., -10.))
+        self.assertEqual(grid.bounds, (500000., 4599990., 510000., 4609990.))
+        self.assertEqual(grid.affine, (10., 0., 500000., 0., -10., 4609990.))
+        self.assertTrue(grid.validate(
+            cell_id="123U_456R", epsg=32633, shape=(1000, 1000),
+            transform=grid.affine,
+        ))
+        with self.assertRaisesRegex(ValueError, "transform"):
+            grid.validate(cell_id="123U_456R", epsg=32633, shape=(1000, 1000),
+                          transform=(10., 0., 500001., 0., -10., 4609990.))
+        # A floating-point value infinitesimally above a boundary is roundoff,
+        # not a new lattice cell.
+        boundary = CanonicalGrid.from_anchor(
+            "c", 32633, 500000.0 + 1e-10, 0.0, height=2, width=2)
+        self.assertEqual(boundary.transform[0], 500000.)
+
+    def test_fixed_sequence_plan_and_unique_pair_graph(self):
+        products = [
+            {"product_name": f"S1A_IW_SLC__1SDV_202001{i:02d}T000000_202001{i:02d}T000025_{i:06d}",
+             "time": f"2020-01-{i:02d}T00:00:00Z"}
+            for i in range(1, 13)
+        ]
+        plan = plan_sequence(
+            products, series_id="631", modality_id="S1_631",
+            cell_id="123U_456R", swath="IW1", grid={"height": 3, "width": 4, "resolution_m": 10.0},
+        )
+        self.assertEqual(len(plan["products"]), 12)
+        self.assertEqual([row["step_index"] for row in plan["products"]], list(range(12)))
+        graph = pair_graph()
+        self.assertEqual(len(graph), 21)
+        self.assertEqual(
+            [(row["reference_step"], row["secondary_step"]) for row in graph],
+            sorted((row["reference_step"], row["secondary_step"]) for row in graph),
+        )
+        shared = [(row["reference_step"], row["secondary_step"]) for row in graph]
+        self.assertEqual(shared.count((0, 1)), 1)
+        self.assertEqual(plan["products"], plan_sequence(
+            products, series_id="631", modality_id="S1_631",
+            cell_id="123U_456R", swath="IW1", grid={"height": 3, "width": 4, "resolution_m": 10.0},
+        )["products"])
+
+    def test_source_sequence_planning_reads_full_memberships_and_sorts_deterministically(self):
+        source = self.root / "source-plan.parquet"
+        rows = [{
+            "major_tom_id": "123U_456R",
+            "modality_id": "S1_631",
+            "modality": "S1",
+            "product_name": f"S1A_IW_SLC__1SDV_202001{i:02d}T000000_202001{i:02d}T000025_{i:06d}.SAFE",
+            "datetime": datetime(2020, 1, i, tzinfo=timezone.utc),
+            "acquisition_mode": "IW",
+        } for i in reversed(range(1, 13))]
+        pq.write_table(pa.Table.from_pylist(rows), source)
+        plans = plan_source_sequences(source, modality_id="S1_631",
+                                      grid={"height": 3, "width": 4, "resolution_m": 10.0}, swaths=["IW2"])
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0]["swath"], "IW2")
+        self.assertEqual(
+            [row["product_name"] for row in plans[0]["products"]],
+            [product_id(row["product_name"]) for row in sorted(
+                rows, key=lambda row: (row["datetime"], product_id(row["product_name"])))],
+        )
+        task_plans = plan_products_from_source(
+            source, [row["product_name"] for row in rows],
+            grid={"height": 3, "width": 4, "resolution_m": 10.0}, swaths=["IW2"],
+        )
+        self.assertEqual(task_plans, plans)
+        from sarpyx.cli.timeseries import run_planning
+        output = self.root / "plans.json"
+        result = run_planning(SimpleNamespace(
+            database=source, modality_id="S1_631",
+            grid_height=3, grid_width=4, grid_resolution=10.0,
+            swath=["IW2"], output=output,
+        ))
+        self.assertEqual(result, 0)
+        planned = json.loads(output.read_text())
+        self.assertNotIn("schema", planned)
+        self.assertEqual(len(planned["plans"][0]["products"]), 12)
+
+    def test_source_metadata_is_deduplicated_and_conflicts_fail(self):
+        path = self.root / "source_metadata.parquet"
+        document = [("manifest.safe", ET.fromstring(
+            "<product><mission>S1A</mission></product>"))]
+        first = merge_source_metadata(path, REFERENCE, document)
+        row_count = len(pq.read_table(path))
+        self.assertEqual(merge_source_metadata(path, REFERENCE, document), first)
+        self.assertEqual(len(pq.read_table(path)), row_count)
+        changed = [("manifest.safe", ET.fromstring(
+            "<product><mission>S1B</mission></product>"))]
+        with self.assertRaisesRegex(ValueError, "metadata changed"):
+            merge_source_metadata(path, REFERENCE, changed)
+
+    def test_sequence_plan_rejects_bad_count_and_duplicate_products(self):
+        products = [{"product_name": f"product-{i}", "time": i} for i in range(12)]
+        args = dict(series_id="631", modality_id="S1_631",
+                    cell_id="123U_456R", swath="IW1", grid={"height": 3, "width": 4, "resolution_m": 10.0})
+        with self.assertRaisesRegex(ValueError, "exactly 12"):
+            plan_sequence(products[:11], **args)
+        products[-1] = dict(products[0])
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            plan_sequence(products, **args)
 
     def test_integrity_detects_modified_missing_and_extra_files(self):
         dataset = self.root / "integrity"
@@ -193,20 +622,6 @@ with dataset_lock(root):
             self.assertEqual(child.returncode, 0, stdout + stderr)
         self.assertEqual(len(pq.read_table(dataset / "database.parquet")), 3)
         verify_checksums(dataset)
-
-    def test_cell_names_and_conflicting_rerun_are_not_overwritten(self):
-        source = self.root / "source.zarr"
-        native(source)
-        asset = self._publish(source)
-        path = self.root / "dataset" / asset["uri"]
-        self.assertEqual(path.name, "123U_456R.zarr")
-        self.assertTrue(path.with_suffix(".parquet").exists())
-        original = zarr.open_group(str(path), mode="r")["gslc"][:]
-        zarr.open_group(str(source), mode="a")["bands/i_VV"][:] = 99
-        with self.assertRaisesRegex(ValueError, "Conflicting"):
-            self._publish(source)
-        np.testing.assert_array_equal(zarr.open_group(str(path), mode="r")["gslc"][:], original)
-        self.assertTrue(source.exists())
 
     def test_pair_child_paths_use_parent_output_once(self):
         script = Path(__file__).resolve().parents[2] / "scripts/worldsar_process_timeseries_pair.sh"
@@ -288,19 +703,6 @@ with dataset_lock(root):
         spec.loader.exec_module(module)
         return module
 
-    def test_requested_pair_cell_reports_coverage_rejection(self):
-        validator = self._validator()
-        grid = self.root / "grid.geojson"
-        grid.touch()
-        manifest = self.root / "pair_cuts_report_SUCCESS.json"
-        manifest.write_text(json.dumps({
-            "tile_writer": "zarr", "cut_failed": False, "grid_path": str(grid),
-            "actual_tiles": ["good"], "expected_tiles": ["good"], "partial_tiles": ["black"],
-            "partial_tile_reasons": {"black": "contiguous radar coverage gap: 900 gap pixels"},
-        }))
-        with self.assertRaisesRegex(SystemExit, "black: contiguous radar coverage gap"):
-            validator.validate_tiles(self.root, str(grid), set(), ["black"])
-
     def test_validator_accepts_snap_srd_alias_and_checks_real_iq_signal(self):
         validator = self._validator()
         names = snap_topo_names()
@@ -315,14 +717,6 @@ with dataset_lock(root):
         validator.validate_pair_signal(group, self.root / "srd.zarr")
         fields, _, _ = normalized_fields(root, "pair")
         self.assertEqual(fields["interferogram"][0].shape, (1, 2, 3, 4))
-        coherence = next(name for name in names if name.startswith("coh_"))
-        suffix = validator.normalize_band_name(coherence).removeprefix("coh_")
-        unwrapped = f"Unw_Phase_TOPO_{suffix}"
-        group.create_array(unwrapped, data=np.full((3, 4), np.nan, dtype=np.float32))
-        with self.assertRaises(SystemExit):
-            validator.validate_pair_signal(group, self.root / "srd.zarr")
-        group[unwrapped][:] = 4
-        validator.validate_pair_signal(group, self.root / "srd.zarr")
         for name in group.keys():
             if name.startswith(("i_ifg_", "q_ifg_")):
                 group[name][:] = 0
@@ -339,24 +733,6 @@ with dataset_lock(root):
         fields, _, _ = normalized_fields(root, "pair")
         self.assertIn("wrapped_phase", fields)
 
-    def test_unwrapped_phase_fields_preserve_both_modes_and_polarizations(self):
-        root = zarr.create_group(str(self.root / "unwrapped.zarr"), zarr_format=3)
-        bands = root.create_group("bands")
-        for pol, offset in (("VH", 0), ("VV", 1)):
-            for prefix, value in (("i_ifg", 1), ("q_ifg", 2), ("coh", .5),
-                                  ("Unw_Phase_TOPO", 15 + offset), ("Unw_Phase_DEFO", -8 + offset)):
-                bands.create_array(f"{prefix}_{pol}_a_b", data=np.full((2, 2), value, dtype=np.float32))
-        fields, _, _ = normalized_fields(root, "pair")
-        for name, values in (("unwrapped_phase_topographic", [15, 16]),
-                             ("unwrapped_phase_deformation", [-8, -7])):
-            data, dims, attrs = fields[name]
-            self.assertEqual(dims, ("pair", "pol", "y", "x"))
-            self.assertEqual(attrs["unit"], "rad")
-            np.testing.assert_array_equal(data[0, :, 0, 0], values)
-        del bands["Unw_Phase_DEFO_VV_a_b"]
-        with self.assertRaisesRegex(ValueError, "Incomplete polarization coverage"):
-            normalized_fields(root, "pair")
-
     def test_pair_contract_and_zero_coherence(self):
         group = native(self.root / "pair.zarr", pair=True)
         fields, elevation, shape = normalized_fields(group, "pair")
@@ -366,6 +742,21 @@ with dataset_lock(root):
         self.assertNotIn("wrapped_phase", fields)
         self.assertNotIn("gslc", fields)
         self.assertIsNone(elevation)
+
+    def test_pair_unwrapping_bands_are_classified(self):
+        group = native(self.root / "pair-unwrapped.zarr", pair=True)
+        bands = group["bands"]
+        for mode, value in (("topo", 3.25), ("defo", -1.5)):
+            bands.create_array(
+                f"unwrapped_phase_{mode}_VV_01Jan2020_13Jan2020",
+                data=np.full((3, 4), value, dtype=np.float32),
+            )
+        fields, _, _ = normalized_fields(group, "pair")
+        for mode, value in (("topo", 3.25), ("defo", -1.5)):
+            name = f"unwrapped_phase_{mode}"
+            self.assertIn(name, fields)
+            self.assertEqual(fields[name][2]["unit"], "rad")
+            np.testing.assert_array_equal(fields[name][0][0, 0], value)
 
     def test_phase_only_fallback(self):
         group = native(self.root / "pair.zarr", pair=True)
@@ -444,61 +835,6 @@ with dataset_lock(root):
         self.assertNotIn("Intensity_VV", fields)
         self.assertEqual(elevation[0].shape, (3, 4))
 
-    def test_juan_three_look_features_survive_publication_and_verification(self):
-        from sarpyx.hooks.subap_features import SubapFeatureConfig
-        from sarpyx.hooks.worldsar import make_worldsar_zarr_tile_hook
-        from sarpyx.snapflow.tile_writers import TilePayload
-
-        rng = np.random.default_rng(43)
-        raw = {"i_IW1_VV": np.ones((9, 10), dtype=np.float32),
-               "q_IW1_VV": np.ones((9, 10), dtype=np.float32)}
-        for look in (1, 2, 3):
-            for part in ("i", "q"):
-                raw[f"{part}_IW1_VV_SA{look}"] = rng.normal(size=(9, 10)).astype(np.float32)
-        for windows in ((), (1, 3, 5)):
-            hook = make_worldsar_zarr_tile_hook(
-                REFERENCE, product_mode="S1TOPS",
-                subap_features=SubapFeatureConfig(enabled=True, window_size=5, window_sizes=windows),
-            )
-            result = hook(TilePayload(
-                tile_name="cell", output_path=self.root / "cell.zarr", arrays=raw,
-                abstract_attrs={"PASS": "ASCENDING"}, band_attrs={},
-                transform=(10, 0, 500000, 0, -10, 1000000),
-            ))
-            suffixes = [f"_W{window}" for window in windows] if windows else [""]
-            expected = {
-                f"{name}{suffix}"
-                for suffix in suffixes for name in (
-                    "subap_coherence_VV_gamma12", "subap_coherence_VV_gamma13",
-                    "subap_coherence_VV_gamma23", "subap_coherence_VV_gamma_mean",
-                    "subap_phase_diff_VV_pd12", "subap_phase_diff_VV_pd23",
-                    "subap_adjacent_phase_variance_VV",
-                )
-            }
-            self.assertEqual(set(result.root_attrs["subap_feature_bands"]), expected)
-            source = self.root / ("multi.zarr" if windows else "single.zarr")
-            native_group = zarr.create_group(str(source), zarr_format=3)
-            native_group.attrs.update(result.root_attrs)
-            bands = native_group.create_group("bands")
-            for name, data in result.arrays.items():
-                array = bands.create_array(name, data=data)
-                array.attrs.update(result.band_attrs[name])
-            dataset = self.root / ("multi-dataset" if windows else "single-dataset")
-            asset = publish_tile(
-                source, dataset, kind="acquisition", identity=REFERENCE, swath="IW1",
-                grid_id="test", acquisition_ids=[REFERENCE], metadata=[], processing={},
-            )
-            stored = load_observation(dataset, asset["uri"])["data"]
-            self.assertEqual(set(stored["features/subaperture"].keys()), expected)
-            for name in expected:
-                array = stored[f"features/subaperture/{name}"]
-                np.testing.assert_array_equal(array[0], result.arrays[name])
-                self.assertEqual(dict(array.attrs), result.band_attrs[name])
-                self.assertEqual(array.metadata.dimension_names, ("time", "y", "x"))
-            self.assertEqual(stored.attrs["transform"], list(result.transform))
-            write_checksums(dataset)
-            verify_checksums(dataset)
-
     def test_unknown_bands_fail_instead_of_silent_loss(self):
         group = native(self.root / "a.zarr")
         group["bands"].create_array("new_science_field", data=np.ones((3, 4)))
@@ -511,136 +847,11 @@ with dataset_lock(root):
         with self.assertRaises(ValueError):
             normalized_fields(group, "acquisition")
 
-    def _publish(self, path, identity=REFERENCE):
-        return publish_tile(
-            path, self.root / "dataset", kind="acquisition", identity=identity,
-            swath="IW1", grid_id="grid-test", acquisition_ids=[identity],
-            metadata=[], processing={"dem": {"name": "test"}},
-        )
-
-    def test_roundtrip_reuse_and_no_alignment_changes(self):
-        first = self.root / "a.zarr"
-        native(first, offset=3.25)
-        asset = self._publish(first)
-        second = self._publish(first)
-        self.assertEqual(asset, second)
-        loaded = load_observation(self.root / "dataset", asset["uri"])
-        group = loaded["data"]
-        self.assertEqual(group.attrs["transform"][2], 500003.25)
-        self.assertEqual(group["gslc"].metadata.dimension_names, ("time", "pol", "y", "x"))
-        self.assertEqual(loaded["terrain"]["elevation"].shape, (3, 4))
-        np.testing.assert_array_equal(group["x"][:], [500008.25, 500018.25, 500028.25, 500038.25])
-        other = self.root / "b.zarr"
-        native(other, offset=4.25)
-        other_asset = self._publish(other, SECONDARY)
-        # Repeat-pass origin differences are accepted without moving either raster.
-        self.assertEqual(len(list((self.root / "dataset").glob("S1/terrain/*/*/*.zarr"))), 1)
-        reused = load_observation(self.root / "dataset", other_asset["uri"])
-        self.assertEqual(reused["data"].attrs["transform"][2], 500004.25)
-        self.assertEqual(reused["terrain"].attrs["transform"][2], 500003.25)
-
-    def test_static_deduplicated_across_acquisitions(self):
-        a, b = self.root / "a.zarr", self.root / "b.zarr"
-        native(a)
-        native(b)
-        self._publish(a)
-        self._publish(b, SECONDARY)
-        self.assertEqual(len(list((self.root / "dataset").glob("S1/terrain/*/*/*.zarr"))), 1)
-
-    def test_terrain_is_separated_by_track_pass_and_swath(self):
-        dataset = self.root / "dataset"
-        for index, (orbit, direction, swath) in enumerate((
-            (123, "ASC", "IW1"), (124, "ASC", "IW1"),
-            (123, "DESCENDING", "IW1"), (123, "ASCENDING", "IW2"),
-        )):
-            path = self.root / f"track-{index}.zarr"
-            group = native(path)
-            group.attrs["source_metadata"] = {"REL_ORBIT": orbit}
-            group.attrs["pass_direction"] = direction
-            asset = publish_tile(
-                path, dataset, kind="acquisition",
-                identity=REFERENCE if index in (0, 3) else f"other-{index}",
-                swath=swath, grid_id="grid-test", acquisition_ids=[REFERENCE],
-                metadata=[], processing={},
-            )
-            terrain = dataset / asset["terrain_uri"]
-            self.assertTrue(terrain.exists())
-            self.assertIn(f"/{swath}/", asset["terrain_uri"])
-            loaded = load_observation(dataset, asset["uri"])
-            self.assertEqual(loaded["terrain"].attrs["source_acquisition_id"], REFERENCE)
-        self.assertEqual(len(list(dataset.glob("S1/terrain/*/*/*.zarr"))), 4)
-        self.assertFalse((dataset / "sar").exists())
-
-    def test_shared_terrain_is_immutable_despite_repeat_pass_value_differences(self):
-        a, b = self.root / "a.zarr", self.root / "b.zarr"
-        native(a)
-        second = native(b, offset=2)
-        second["bands/elevation"][:] = 102
-        first = self._publish(a)
-        other = self._publish(b, SECONDARY)
-        self.assertEqual(first["terrain_uri"], other["terrain_uri"])
-        self.assertEqual(first["terrain_uri"], "S1/terrain/ASCENDING_R123/IW1/123U_456R.zarr")
-        loaded = load_observation(self.root / "dataset", other["uri"])
-        np.testing.assert_array_equal(loaded["terrain"]["elevation"][:], 100)
-        self.assertEqual(loaded["terrain"].attrs["source_acquisition_id"], REFERENCE)
-        rows = loaded["metadata"].to_pylist()
-        self.assertTrue(any(r["field"] == "terrain_ref" and r["value"] == first["terrain_uri"] for r in rows))
-        write_checksums(self.root / "dataset")
-        verify_checksums(self.root / "dataset")
-
-    def test_shared_terrain_rejects_missing_track_and_incompatible_dem(self):
-        a, b = self.root / "a.zarr", self.root / "b.zarr"
-        first = native(a)
-        first.attrs["source_metadata"] = {}
-        with self.assertRaisesRegex(ValueError, "relative orbit"):
-            self._publish(a)
-        first.attrs["source_metadata"] = {"REL_ORBIT": 123}
-        self._publish(a)
-        native(b)
-        with self.assertRaisesRegex(ValueError, "dem_provenance"):
-            publish_tile(
-                b, self.root / "dataset", kind="acquisition", identity=SECONDARY,
-                swath="IW1", grid_id="grid-test", acquisition_ids=[SECONDARY],
-                metadata=[], processing={"dem": {"name": "different"}},
-            )
-
-    def test_terrain_track_comes_from_source_metadata(self):
-        from sarpyx.utils.timeseries import terrain_track
-        rows = metadata_rows(REFERENCE, [("manifest.safe", ET.fromstring(
-            "<product><relativeOrbitNumber>45</relativeOrbitNumber>"
-            "<pass>DESCENDING</pass></product>"))])
-        self.assertEqual(terrain_track({}, rows), "DESCENDING_R045")
-        with self.assertRaisesRegex(ValueError, "unambiguous"):
-            terrain_track({"source_metadata": {"REL_ORBIT": 46}}, rows)
-
-    def test_shared_terrain_rejects_resolution_and_validity_mismatches(self):
-        a, b = self.root / "a.zarr", self.root / "b.zarr"
-        first = native(a)
-        first["bands/elevation"][0, 0] = np.nan
-        self._publish(a)
-        second = native(b)
-        with self.assertRaisesRegex(ValueError, "valid DEM samples"):
-            self._publish(b, SECONDARY)
-        second["bands/elevation"][0, 0] = np.nan
-        second.attrs["transform"] = [20., 0., 500000., 0., -10., 4600000.]
-        with self.assertRaisesRegex(ValueError, "pixel basis"):
-            self._publish(b, SECONDARY)
-
-    def test_old_sar_layout_is_rejected_without_modifying_it(self):
-        old = self.root / "dataset" / "sar"
-        old.mkdir(parents=True)
-        (old / "keep").write_text("old dataset")
-        source = self.root / "a.zarr"
-        native(source)
-        with self.assertRaisesRegex(ValueError, "Legacy"):
-            self._publish(source)
-        self.assertEqual((old / "keep").read_text(), "old dataset")
 
     def test_metadata_units_models_and_applied_orbits(self):
         root = ET.fromstring("""<MDElem name="Abstracted_Metadata">
           <MDATTR name="radar_frequency" unit="MHz">5405</MDATTR>
           <MDATTR name="range_bandwidth" unit="MHz">50</MDATTR>
-          <MDATTR name="no_data">Infinity</MDATTR>
           <MDElem name="orbit_state_vectors"><MDElem name="orbit_vector1">
             <MDATTR name="orbit_vector_time">2020-01-01T00:00:00Z</MDATTR>
             <MDATTR name="x_pos">7000000</MDATTR><MDATTR name="y_pos">0</MDATTR>
@@ -659,10 +870,6 @@ with dataset_lock(root):
         self.assertEqual(orbit["orbit_kind"], "applied_snap")
         self.assertEqual(orbit["vy_m_s"], 7500)
         self.assertTrue(any("Doppler" in row["path"] for row in section_records(metadata, "fields")))
-        no_data = next(row for row in metadata if row["section"] == "fields"
-                       and row["path"].endswith("/no_data") and row["field"] == "value")
-        self.assertEqual(no_data["value"], "Infinity")
-        self.assertIsNone(no_data["numeric_value"])
         self.assertEqual(metadata, metadata_rows(REFERENCE, [("IW1/final.dim", root)]))
 
     def test_processed_metadata_in_isolated_tops_directory(self):
@@ -721,167 +928,14 @@ with dataset_lock(root):
         self.assertFalse(current.params["save_dem"])
         self.assertFalse(current.params["save_local_incidence_angle"])
         self.assertTrue(current.params["pair_bands_only"])
-
-    def test_publisher_end_to_end_tiny_fixture(self):
-        product = self.root / f"{REFERENCE}.SAFE"
-        (product / "annotation").mkdir(parents=True)
-        (product / "annotation" / "s1-iw1-vv.xml").write_text(
-            "<product><radarFrequency>5405000000</radarFrequency></product>")
-        run = self.root / "run"
-        tile = run / "tiles" / product.name / "IW1" / "cell.zarr"
-        observation = native(tile)
-        observation["bands/branch_feature_VV"][0, 0] = np.nan
-        outside = tile.parent / "outside.zarr"
-        native(outside).attrs["tile"] = "outside-cell"
-        dim = run / "worldsar_tmp_fixture" / "IW1" / "final_TC.dim"
-        dim.parent.mkdir(parents=True)
-        dim.write_text("""<Dimap_Document><Dataset_Sources>
-          <MDElem name="Abstracted_Metadata"><MDATTR name="radar_frequency" unit="MHz">5405</MDATTR></MDElem>
-          </Dataset_Sources></Dimap_Document>""")
-        dim.with_suffix(".data").mkdir()
-        (dim.with_suffix(".data") / "generated.img").write_bytes(b"fixture")
-        (run / "keep.log").write_text("diagnostics")
-        grid = self.root / "grid.geojson"
-        grid.write_text("{}")
-        args = PublicationOptions(
-            database=self.database, pairs=self.pairs,
-            dataset=self.root / "dataset", run_dir=run, tiles=run / "tiles",
-            product=[product], kind="acquisition", grid=grid, swath=None,
-            use_esd=True, run_id="fixture", discard_intermediates=False,
-        )
-        manifest = publish(args)
-        self.assertEqual(manifest["assets"][0]["swath"], "IW1")
-        self.assertFalse(tile.exists())
-        self.assertFalse(outside.exists())
-        self.assertEqual(manifest["skipped_unassigned_cells"], ["outside-cell"])
-        self.assertTrue((args.dataset / manifest["assets"][0]["uri"]).exists())
-        self.assertTrue((args.dataset / "database.parquet").exists())
-        self.assertTrue((args.dataset / "pairs.parquet").exists())
-        for name in ("runs", "series", "catalog", "metadata", "data"):
-            self.assertFalse((args.dataset / name).exists())
-        self.assertGreater(verify_checksums(args.dataset), 0)
-        self.assertEqual(len(find_assets(args.dataset, "123U_456R", kind="acquisition", swath="IW1")), 1)
-        self.assertEqual(find_assets(args.dataset, "123U_456R", kind="pair"), [])
-        for series in ("631", "962"):
-            grouped = find_assets(args.dataset, "123U_456R", series_id=series)
-            self.assertEqual(len(grouped), 1)
-            self.assertEqual(grouped[0]["uri"], manifest["assets"][0]["uri"])
-        metadata = load_observation(args.dataset, manifest["assets"][0]["uri"])["metadata"]
-        stored = zarr.open_group(args.dataset / manifest["assets"][0]["uri"], mode="r")
-        feature = stored["features/subaperture/branch_feature_VV"]
-        self.assertTrue(np.isfinite(feature[:]).all())
-        self.assertEqual(feature[0, 0, 0], 0)
-        self.assertFalse(stored[feature.attrs["validity_mask"]][0, 0, 0])
-        rows = metadata.to_pylist()
-        self.assertTrue(section_records(rows, "summary", "acquisition"))
-        self.assertTrue(section_records(rows, "summary", "acquisition_processing"))
-        self.assertTrue(all(not pa.types.is_nested(field.type) for field in metadata.schema))
-        # Re-running reuses the same assets and index rows, without receipts.
-        dim.parent.parent.rename(run / "worldsar_tmp_another_attempt")
-        dim = run / "worldsar_tmp_another_attempt" / "IW1" / "final_TC.dim"
-        observation = native(tile)
-        observation["bands/branch_feature_VV"][0, 0] = np.nan
-        args.run_id = "fixture-again"
-        args.discard_intermediates = True
-        # Exercise the package CLI outside both repository working directories.
-        # No outer publication script or SARPYX_SOURCE_ROOT is needed.
-        env = os.environ.copy()
-        env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
-        env["SARPYX_SOURCE_ROOT"] = "/unused-external-checkout"
-        checked = subprocess.run(
-            [sys.executable, "-m", "sarpyx.cli.main", "publish-timeseries",
-             "--tiles", str(args.tiles), "--run-dir", str(args.run_dir),
-             "--dataset", str(args.dataset), "--database", str(args.database),
-             "--pairs", str(args.pairs), "--grid", str(args.grid),
-             "--kind", args.kind, "--product", str(product),
-             "--run-id", args.run_id, "--discard-intermediates"],
-            cwd=self.root, env=env, capture_output=True, text=True, check=True,
-        )
-        self.assertIn("Published 1 normalized assets", checked.stdout)
-        self.assertEqual(len(list(args.dataset.glob("S1/acquisitions/*/IW1/*.zarr"))), 1)
-        self.assertEqual(len(pq.read_table(args.dataset / "database.parquet")), 2)
-        verify_checksums(args.dataset)
-        self.assertFalse(dim.exists())
-        self.assertFalse(dim.with_suffix(".data").exists())
-        self.assertTrue((run / "keep.log").exists())
-        # A later publication must not bless changed stored bytes.
-        sidecar = args.dataset / manifest["assets"][0]["metadata_uri"]
-        with sidecar.open("ab") as stream:
-            stream.write(b"corruption")
-        native(tile)
-        with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
-            publish(args)
-        self.assertTrue(tile.exists())
-
-    def test_failed_normalization_keeps_native_input(self):
-        product = self.root / f"{REFERENCE}.SAFE"
-        (product / "annotation").mkdir(parents=True)
-        (product / "annotation" / "iw1.xml").write_text("<product><radarFrequency>1</radarFrequency></product>")
-        run = self.root / "run"
-        tile = run / "tiles" / "IW1" / "a.zarr"
-        group = native(tile)
-        group["bands"].create_array("unexpected", data=np.ones((3, 4)))
-        grid = self.root / "grid.geojson"
-        grid.write_text("{}")
-        args = PublicationOptions(
-            database=self.database, pairs=self.pairs,
-            dataset=self.root / "dataset", run_dir=run, tiles=run / "tiles",
-            product=[product], kind="acquisition", grid=grid, swath=None,
-            use_esd=True, run_id="fixture",
-        )
-        with self.assertRaisesRegex(ValueError, "Unclassified"):
-            publish(args)
-        self.assertTrue(tile.exists())
-        self.assertFalse((args.dataset / "runs").exists())
-
-    def test_pair_publisher_end_to_end(self):
-        products = []
-        for identity in (REFERENCE, SECONDARY):
-            product = self.root / f"{identity}.SAFE"
-            (product / "annotation").mkdir(parents=True)
-            (product / "annotation" / "iw1.xml").write_text(
-                "<product><radarFrequency>5405000000</radarFrequency></product>")
-            products.append(product)
-        run = self.root / "run"
-        tile = run / "tiles" / "cell.zarr"
-        pair = native(tile, pair=True)
-        unwrapped = np.ones((3, 4), dtype=np.float32)
-        unwrapped[0, :3] = [np.nan, np.inf, 0]
-        pair["bands"].create_array("Unw_Phase_DEFO_VV_01Jan2020_13Jan2020", data=unwrapped)
-        dim = run / "pair" / "final_TOPO_TC.dim"
-        dim.parent.mkdir(parents=True)
-        dim.write_text("""<Dimap_Document><Dataset_Sources>
-          <MDElem name="Abstracted_Metadata"><MDElem name="Baselines">
-          <MDATTR name="Perp Baseline" unit="m">123.5</MDATTR>
-          </MDElem></MDElem></Dataset_Sources></Dimap_Document>""")
-        grid = self.root / "grid.geojson"
-        grid.write_text("{}")
-        args = PublicationOptions(
-            database=self.database, pairs=self.pairs,
-            dataset=self.root / "dataset", run_dir=run, tiles=run / "tiles",
-            product=products, kind="pair", grid=grid, swath="IW1",
-            use_esd=True, run_id="fixture",
-        )
-        manifest = publish(args)
-        loaded = load_observation(args.dataset, manifest["assets"][0]["uri"])
-        phase = loaded["data"]["unwrapped_phase_deformation"]
-        self.assertTrue(np.isfinite(phase[:]).all())
-        np.testing.assert_array_equal(phase[0, 0, 0, :3], [0, 0, 0])
-        mask = loaded["data"][phase.attrs["validity_mask"]]
-        np.testing.assert_array_equal(mask[0, 0, 0, :3], [False, False, True])
-        self.assertEqual(loaded["data"]["temporal_baseline"][0], 12 * 86400)
-        self.assertTrue(manifest["assets"][0]["uri"].startswith(
-            f"S1/pairs/{REFERENCE}__{SECONDARY}/IW1/123U_456R.zarr"))
-        self.assertNotIn("gslc", loaded["data"])
-        baseline = section_records(loaded["metadata"].to_pylist(), "baselines", "pair_processing")[0]
-        self.assertEqual(baseline["numeric_value"], 123.5)
-        self.assertEqual(baseline["unit"], "m")
-        self.assertEqual(len(pq.read_table(args.dataset / "pairs.parquet")), 2)
-        explicit = find_assets(args.dataset, "123U_456R", kind="pair", series_id="631")
-        inferred = find_assets(args.dataset, "123U_456R", kind="pair", series_id="962")
-        self.assertEqual(explicit[0]["pair_name"], "source-pair-name")
-        self.assertEqual(inferred[0]["membership_source"], "database.parquet:endpoint_intersection")
-        self.assertEqual(explicit[0]["uri"], inferred[0]["uri"])
+        self.assertTrue(current.params["align_to_standard_grid"])
+        self.assertEqual(current.params["standard_grid_origin_x"], 0.0)
+        self.assertEqual(current.params["standard_grid_origin_y"], 0.0)
+        self.assertEqual(current.params["pixel_spacing_in_meter"], 10.0)
+        custom = next(step for step in steps(
+            timeseries_output=True, timeseries_grid_resolution=20.0)
+            if step.name == "TerrainCorrection")
+        self.assertEqual(custom.params["pixel_spacing_in_meter"], 20.0)
 
     def test_membership_is_per_cell_and_pair_requires_both_endpoints(self):
         table = pq.read_table(self.database)

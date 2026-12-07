@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from sarpyx.snapflow.runtime import PipelineStep
+from sarpyx.utils.timeseries_grid import snap_grid_alignment_params
 
 DEFAULT_ORBIT_TYPE = "Sentinel Precise (Auto Download)"
 INPUT_KIND = "double"
@@ -35,6 +36,7 @@ def steps(
     snaphu_max_single_tile_pixels: int = 6_000_000,
     img_resampling_method: str = "BILINEAR_INTERPOLATION",
     unwrapped_resampling_method: str = "BILINEAR_INTERPOLATION",
+    timeseries_grid_resolution: float = DEFAULT_PIXEL_SPACING_M,
 ):
     """Build the recipe; disabling DEM masking requires land-coverage preflight.
 
@@ -91,6 +93,11 @@ def steps(
             "master_orbit",
         ),
         PipelineStep(
+            "Calibration",
+            {"source_ref": "master_orbit", "output_complex": True, "outdir": "master"},
+            "master_cal",
+        ),
+        PipelineStep(
             "TopsarSplit",
             {"source_ref": "slave", "outdir": "slave", **split_params},
             "slave_split",
@@ -101,10 +108,15 @@ def steps(
             "slave_orbit",
         ),
         PipelineStep(
+            "Calibration",
+            {"source_ref": "slave_orbit", "output_complex": True, "outdir": "slave"},
+            "slave_cal",
+        ),
+        PipelineStep(
             "TopsarCoregistration",
             {
-                "master_ref": "master_orbit",
-                "slave_ref": "slave_orbit",
+                "master_ref": "master_cal",
+                "slave_ref": "slave_cal",
                 "outdir": "pair",
                 "use_esd": use_esd,
                 "dem_name": dem_name,
@@ -159,14 +171,16 @@ def steps(
                 "output_name_ref": "topo",
                 "outdir": "pair",
                 "dem_name": dem_name,
-                "pixel_spacing_in_meter": pixel_spacing_in_meter,
                 "map_projection": map_projection,
+                "pixel_spacing_in_meter": pixel_spacing_in_meter,
+                **(snap_grid_alignment_params(timeseries_grid_resolution)
+                   if timeseries_output else {}),
                 "nodata_value_at_sea": nodata_value_at_sea,
                 "img_resampling_method": (img_resampling_method if snaphu_coherence_floor is None
                                           else unwrapped_resampling_method),
                 "mask_aware_unwrapped": snaphu_coherence_floor is None,
                 "unwrapped_resampling_method": unwrapped_resampling_method,
-                 **({"pair_bands_only": True, "coverage_ref": topographic_ref, "save_dem": False,
+                **({"pair_bands_only": True, "coverage_ref": topographic_ref, "save_dem": False,
                     "save_local_incidence_angle": False} if timeseries_output else {}),
             },
             "terrain_corrected",

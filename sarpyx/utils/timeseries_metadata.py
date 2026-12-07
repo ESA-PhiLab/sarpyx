@@ -4,6 +4,8 @@ No SNAP invocation or downloads; missing source metadata is not fabricated.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import tempfile
 import xml.etree.ElementTree as ET
@@ -295,9 +297,54 @@ def metadata_rows(identity: str, documents, *, role="acquisition", geometry_docu
 
 METADATA_SCHEMA = pa.schema([
     *[(name, pa.string()) for name in (
-        "role", "observation_id", "section", "source", "path", "unit", "field", "value")],
+        "role", "observation_id", "section", "source", "path", "unit", "field", "value",
+        "cell_id", "swath")],
+    ("sequence_index", pa.int64()), ("step_index", pa.int64()),
+    ("edge_index", pa.int64()), ("terrain_sample_index", pa.int64()),
     ("record_index", pa.int64()), ("numeric_value", pa.float64()),
 ])
+
+SOURCE_METADATA_SCHEMA = pa.schema([
+    ("product_name", pa.string()),
+    *METADATA_SCHEMA,
+])
+
+
+def merge_source_metadata(path, product, documents):
+    """Atomically store original product metadata once per SAFE/ZIP identity."""
+    path = Path(path)
+    identity = product_id(product)
+    rows = metadata_rows(identity, documents, role="source")
+    if not rows:
+        raise ValueError(f"No original metadata records found for product {identity}")
+    incoming = [
+        {"product_name": identity, **row}
+        for row in rows
+    ]
+    previous = pq.read_table(path).to_pylist() if path.exists() else []
+    records = {}
+    for row in [*previous, *incoming]:
+        key = tuple(row.get(name) for name in (
+            "product_name", "role", "observation_id", "section",
+            "source", "record_index", "path", "field",
+        ))
+        value = {field.name: row.get(field.name) for field in SOURCE_METADATA_SCHEMA}
+        if key in records and records[key] != value:
+            raise ValueError(f"Original source metadata changed for product {identity}")
+        records[key] = value
+    table = pa.Table.from_pylist(
+        [records[key] for key in sorted(records, key=lambda x: tuple("" if v is None else str(v) for v in x))],
+        schema=SOURCE_METADATA_SCHEMA,
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stage:
+        temporary = Path(stage.name)
+    try:
+        pq.write_table(table, temporary, compression="zstd")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return identity
 
 
 def write_metadata_sidecar(path, rows):
