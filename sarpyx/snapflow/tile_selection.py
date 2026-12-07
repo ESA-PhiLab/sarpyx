@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -48,7 +49,18 @@ def _feature_has_tile_metadata(feature: dict[str, Any]) -> bool:
 
 def _grid_cell_rectangle(feature: dict[str, Any]) -> dict[str, Any]:
     epsg = int(str(feature["properties"]["epsg"]).split(":")[-1])
-    x_min, y_min, x_max, y_max = grid_cell_utm_bbox({"BL": feature}, epsg)
+    if os.environ.get("SEQUENCE_PLAN"):
+        from sarpyx.utils.timeseries_grid import CanonicalGrid
+
+        grid = CanonicalGrid.from_grid_feature(
+            feature,
+            resolution=float(os.environ.get("TIMESERIES_GRID_RESOLUTION", "10")),
+            height=int(os.environ.get("TIMESERIES_GRID_HEIGHT", "1000")),
+            width=int(os.environ.get("TIMESERIES_GRID_WIDTH", "1000")),
+        )
+        x_min, y_min, x_max, y_max = grid.bounds
+    else:
+        x_min, y_min, x_max, y_max = grid_cell_utm_bbox({"BL": feature}, epsg)
     transformer = pyproj.Transformer.from_crs(epsg, 4326, always_xy=True)
     corners = {
         "TL": transformer.transform(x_min, y_max),
@@ -56,10 +68,12 @@ def _grid_cell_rectangle(feature: dict[str, Any]) -> dict[str, Any]:
         "BR": transformer.transform(x_max, y_min),
         "BL": transformer.transform(x_min, y_min),
     }
+    properties = dict(feature["properties"])
+    properties["_source_anchor_lonlat"] = list(feature["geometry"]["coordinates"][:2])
     return {
         corner: {
             "type": "Feature",
-            "properties": dict(feature["properties"]),
+            "properties": dict(properties),
             "geometry": {"type": "Point", "coordinates": [float(lon), float(lat)]},
         }
         for corner, (lon, lat) in corners.items()

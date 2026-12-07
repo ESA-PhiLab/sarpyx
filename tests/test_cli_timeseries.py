@@ -21,6 +21,7 @@ def _flags(tmp_path):
         "--kind", "pair", "--product", str(tmp_path / "reference.SAFE"),
         "--product", str(tmp_path / "secondary.SAFE"), "--swath", "IW2",
         "--use-esd", "false", "--run-id", "fixture",
+        "--sequence-plan", str(tmp_path / "sequence-plan.json"),
         "--required-cell", "cell-a", "--required-cell", "cell-b", "--discard-intermediates",
     ]
 

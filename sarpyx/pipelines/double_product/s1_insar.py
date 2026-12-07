@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from sarpyx.snapflow.runtime import PipelineStep
+from sarpyx.utils.timeseries_grid import snap_grid_alignment_params
 
 DEFAULT_ORBIT_TYPE = "Sentinel Precise (Auto Download)"
 INPUT_KIND = "double"
@@ -26,6 +27,7 @@ def steps(
     mask_out_area_without_elevation: bool = True,
     nodata_value_at_sea: bool = False,
     timeseries_output: bool = False,
+    timeseries_grid_resolution: float = DEFAULT_PIXEL_SPACING_M,
 ):
     """Build the recipe; disabling DEM masking requires land-coverage preflight.
 
@@ -97,8 +99,10 @@ def steps(
                 "source_ref": "topo",
                 "outdir": "pair",
                 "dem_name": dem_name,
-                "pixel_spacing_in_meter": pixel_spacing_in_meter,
                 "map_projection": map_projection,
+                "pixel_spacing_in_meter": pixel_spacing_in_meter,
+                **(snap_grid_alignment_params(timeseries_grid_resolution)
+                   if timeseries_output else {}),
                 "nodata_value_at_sea": nodata_value_at_sea,
                 **({"pair_bands_only": True, "save_dem": False,
                     "save_local_incidence_angle": False} if timeseries_output else {}),

@@ -168,6 +168,8 @@ def run_sentinel_tops_pipeline(
         orbit_continue_on_fail=orbit_continue_on_fail,
         sentinel_tc_source_band=sentinel_tc_source_band,
         sentinel_subap_decompositions=sentinel_subap_decompositions,
+        timeseries_output=timeseries_output,
+        timeseries_grid_resolution=float(_.get("timeseries_grid_resolution", 10.0)),
         sentinel_pdec_window_size=sentinel_pdec_window_size,
     )
     first_burst = sentinel_first_burst or s1_tops.DEFAULT_FIRST_BURST
@@ -282,6 +284,8 @@ def run_sentinel_strip_pipeline(
             orbit_continue_on_fail=orbit_continue_on_fail,
             sentinel_tc_source_band=sentinel_tc_source_band,
             sentinel_subap_decompositions=sentinel_subap_decompositions,
+            timeseries_output=bool(_.get("timeseries_output", False)),
+            timeseries_grid_resolution=float(_.get("timeseries_grid_resolution", 10.0)),
             sentinel_pdec_window_size=sentinel_pdec_window_size,
         ),
     )

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from sarpyx.hooks.subap_features import SubapFeatureConfig

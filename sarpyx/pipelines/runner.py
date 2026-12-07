@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
@@ -84,18 +85,46 @@ def run_pipeline_target(
     snap_userdir=None,
     product_wkt=None,
     grid_path=None,
+    sequence_plan=None,
     cuts_outdir=None,
     tile_writer="zarr",
     keep_intermediate=True,
 ):
     spec = load_pipeline(target)
     params = dict(params or {})
-    output_dir = Path(output_dir).expanduser()
-    output_dir.mkdir(parents=True, exist_ok=True)
-    _configure_snap(gpt_path, snap_userdir)
-    if spec.input_kind == "single":
-        return _run_single(spec, input_path, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer, keep_intermediate)
-    return _run_double(spec, master, slave, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer)
+    previous_sequence_plan = os.environ.get("SEQUENCE_PLAN")
+    if sequence_plan is not None:
+        from sarpyx.utils.timeseries_grid import read_plan_grid
+
+        sequence_plan = Path(sequence_plan).expanduser().resolve(strict=True)
+        _, grid = read_plan_grid(sequence_plan)
+        if not params.get("timeseries_output"):
+            raise ValueError("--sequence-plan requires timeseries_output=true")
+        planned_resolution = float(grid["resolution_m"])
+        configured_resolution = params.get("timeseries_grid_resolution")
+        if (configured_resolution is not None
+                and float(configured_resolution) != planned_resolution):
+            raise ValueError(
+                "timeseries_grid_resolution conflicts with the frozen sequence plan"
+            )
+        params["timeseries_grid_resolution"] = planned_resolution
+        os.environ["SEQUENCE_PLAN"] = str(sequence_plan)
+    else:
+        # A caller's unrelated shell environment must not opt ordinary pipeline
+        # runs into the timeseries-only canonical-cutting path.
+        os.environ.pop("SEQUENCE_PLAN", None)
+    try:
+        output_dir = Path(output_dir).expanduser()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        _configure_snap(gpt_path, snap_userdir)
+        if spec.input_kind == "single":
+            return _run_single(spec, input_path, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer, keep_intermediate)
+        return _run_double(spec, master, slave, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer)
+    finally:
+        if previous_sequence_plan is None:
+            os.environ.pop("SEQUENCE_PLAN", None)
+        else:
+            os.environ["SEQUENCE_PLAN"] = previous_sequence_plan
 
 
 def _configure_snap(gpt_path, snap_userdir) -> None:

@@ -14,10 +14,10 @@ from pathlib import Path
 import numpy as np
 import zarr
 
-SCHEMA = "worldsar-timeseries-v3"
 POL_RE = re.compile(r"(?:^|_)(HH|HV|VH|VV)(?:_|$)", re.I)
 IQ_RE = re.compile(r"^([iq])_(HH|HV|VH|VV)$", re.I)
 PAIR_RE = re.compile(r"^(i_ifg|q_ifg|phase_ifg|coh|coherence)_(.+)$", re.I)
+UNWRAPPED_RE = re.compile(r"^(?:unwrapped_phase|unw_phase)_(topo|defo)_(.+)$", re.I)
 
 
 def normalize_pair_band_name(name):
@@ -31,9 +31,18 @@ def normalize_pair_band_name(name):
 
 
 def pair_source_bands(names):
-    """Select complex IFG + coherence before TC, phase only as a fallback."""
+    """Select core pair bands and any complete TOPO/DEFO unwrap pair before TC."""
     matched = {}
+    unwrapped = {"topo": {}, "defo": {}}
     for name in sorted(names):
+        unwrap_match = UNWRAPPED_RE.match(name)
+        if unwrap_match:
+            mode = unwrap_match[1].lower()
+            pol = _pol(unwrap_match[2])
+            if pol in unwrapped[mode]:
+                raise ValueError(f"Ambiguous {mode} unwrapped phase for {pol}")
+            unwrapped[mode][pol] = name
+            continue
         match = PAIR_RE.match(normalize_pair_band_name(name))
         if match:
             parts = matched.setdefault(match[2].lower(), {})
@@ -56,6 +65,14 @@ def pair_source_bands(names):
         else:
             raise ValueError(f"No complete interferogram for coherence {suffix}")
         selected.append(coherence)
+    if any(unwrapped.values()):
+        core_pols = {_pol(name) for name in selected}
+        for mode, bands in unwrapped.items():
+            if set(bands) != core_pols:
+                raise ValueError(
+                    f"{mode.upper()} unwrapped phase polarizations must match core pair bands"
+                )
+            selected.extend(bands[pol] for pol in sorted(bands))
     if not selected:
         raise ValueError("No interferogram/coherence bands found")
     return selected
@@ -161,6 +178,8 @@ def normalized_fields(group, kind):
         selected = pair_source_bands(names)
         by_pol = {}
         for name in selected:
+            if UNWRAPPED_RE.match(name):
+                continue
             pol = _pol(name)
             parts = by_pol.setdefault(pol, {})
             match = PAIR_RE.match(normalize_pair_band_name(name))
@@ -187,6 +206,29 @@ def normalized_fields(group, kind):
         fields["coherence"] = (coherence, dims, {"unit": "1", "long_name": "pairwise interferometric coherence magnitude"})
         valid = np.isfinite(signal) & np.isfinite(coherence) & (coherence >= 0) & (coherence <= 1)
         fields["finite_support"] = (valid, dims, {"description": "Finite IFG and coherence in [0,1]; zero coherence is allowed, not a coverage mask"})
+        unwraps = {}
+        unwrap_attrs = {}
+        for name in sorted(names):
+            match = UNWRAPPED_RE.match(name)
+            if not match:
+                continue
+            mode = match[1].lower()
+            pol = _pol(match[2])
+            if (mode, pol) in unwraps:
+                raise ValueError(f"Ambiguous {mode} unwrapped phase for {pol}")
+            unwraps[(mode, pol)] = np.asarray(bands[name][:], dtype=np.float32)
+        for mode in ("topo", "defo"):
+            available = {pol for candidate, pol in unwraps if candidate == mode}
+            if available:
+                if available != set(pols):
+                    raise ValueError(f"{mode} unwrapped phase polarization set differs from core IFG")
+                fields[f"unwrapped_phase_{mode}"] = (
+                    np.stack([unwraps[(mode, pol)] for pol in pols])[None],
+                    dims,
+                    {
+                        "unit": "rad", "unwrapping_run": mode.upper(),
+                    },
+                )
     else:
         pairs = {}
         consumed = set()
@@ -267,140 +309,126 @@ def terrain_track(attrs, metadata):
     return f"{passes.pop()}_R{orbit_numbers.pop():03d}"
 
 
-def shared_terrain(target, attrs, fields):
-    """First published full-cell terrain wins; retain its actual source grid."""
-    if not target.exists():
-        write_store(target, attrs, fields)
-        return
-    existing = zarr.open_group(str(target), mode="r")
-    # Accept repeat-pass origin/elevation differences, not a different DEM,
-    # cell, track, CRS, resolution, shape or raster orientation.
-    for key in ("schema", "kind", "cell_id", "grid_id", "track", "swath",
-                "epsg", "crs_wkt", "pixel_spacing", "shape", "dem_provenance",
-                "source_band_attributes"):
-        if existing.attrs.get(key) != attrs.get(key):
-            raise ValueError(f"Incompatible shared terrain {key}: {target}")
-    if any(existing.attrs["transform"][i] != attrs["transform"][i] for i in (0, 1, 3, 4)):
-        raise ValueError(f"Incompatible shared terrain pixel basis: {target}")
-    if np.any(fields["valid"][0] & ~existing["valid"][:]):
-        raise ValueError(f"Existing shared terrain lacks required valid DEM samples: {target}")
+def _safe_dataset_path(dataset, uri):
+    dataset = Path(dataset).resolve(strict=True)
+    if not isinstance(uri, str) or not uri or Path(uri).is_absolute():
+        raise ValueError("Dataset asset URI must be a non-empty relative path")
+    relative = Path(uri)
+    if any(part in {"", ".", ".."} for part in relative.parts):
+        raise ValueError("Dataset asset URI contains an unsafe path component")
+    target = dataset / relative
+    current = dataset
+    for part in relative.parts:
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("Dataset asset URI may not traverse symlinks")
+    resolved = target.resolve(strict=True)
+    if not resolved.is_relative_to(dataset):
+        raise ValueError("Dataset asset URI escapes the dataset root")
+    return resolved
 
 
-def publish_tile(source, dataset, *, kind, identity, swath, grid_id,
-                 acquisition_ids, metadata, processing):
-    source, dataset = Path(source), Path(dataset)
-    if (dataset / "sar").exists():
-        raise ValueError("Legacy sar/ layout: use a fresh dataset root")
-    for component in (identity, swath, grid_id):
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+", component) or component in {".", ".."}:
-            raise ValueError(f"Unsafe dataset path component: {component!r}")
-    native = zarr.open_group(str(source), mode="r")
-    attrs = dict(native.attrs)
-    cell = attrs.get("tile")
-    if not cell or not re.fullmatch(r"[A-Za-z0-9_.-]+", cell) or cell in {".", ".."}:
-        raise ValueError(f"Unsafe cell ID: {cell!r}")
-    fields, elevation, shape = normalized_fields(native, kind)
-    time_attrs = {"units": "nanoseconds since 1970-01-01 00:00:00", "calendar": "proleptic_gregorian", "time_scale": "UTC"}
-    if kind == "acquisition":
-        fields["time"] = (np.array([sensing_time_ns(acquisition_ids[0], attrs.get("acquisition_time"))], dtype=np.int64), ("time",), time_attrs)
-    else:
-        reference, secondary = map(sensing_time_ns, acquisition_ids)
-        fields["pair"] = (np.array([identity]), ("pair",), {})
-        fields["reference_time"] = (np.array([reference], dtype=np.int64), ("pair",), time_attrs)
-        fields["secondary_time"] = (np.array([secondary], dtype=np.int64), ("pair",), time_attrs)
-        fields["temporal_baseline"] = (np.array([(secondary - reference) / 1e9]), ("pair",), {"unit": "s"})
-    transform = attrs.get("transform")
-    if not transform or len(transform) != 6:
-        raise ValueError("Missing source affine transform")
-    spatial = {key: attrs[key] for key in ("epsg", "crs_wkt", "transform", "pixel_spacing") if key in attrs}
-    spatial["shape"] = list(shape)
-    a, b, c, d, e, f = map(float, transform)
-    # Coordinates describe original sampling; no snapping or resampling.
-    if b == 0 and d == 0:
-        fields["x"] = (c + (np.arange(shape[1]) + .5) * a, ("x",), {"unit": "m"})
-        fields["y"] = (f + (np.arange(shape[0]) + .5) * e, ("y",), {"unit": "m"})
-    attrs_out = {
-        "schema": SCHEMA, "kind": kind, "cell_id": cell, "grid_id": grid_id,
-        "observation_id": identity, "acquisition_ids": acquisition_ids, "swath": swath,
-        "metadata_id": fingerprint(metadata), "processing": processing,
-        "processing_fingerprint": fingerprint(processing),
-        "pass_direction": attrs.get("pass_direction"), "mission": attrs.get("mission"),
-        "acquisition_time": attrs.get("acquisition_time"),
-        **spatial,
-    }
-    data_root = dataset / "S1"
-    target = data_root / ("pairs" if kind == "pair" else "acquisitions") / identity / swath / f"{cell}.zarr"
-    sidecar = target.with_suffix(".parquet")
-    attrs_out["metadata_ref"] = relative_asset(sidecar, dataset)
-    if elevation is not None:
-        data, dem_attrs = elevation
-        track = terrain_track(attrs, metadata)
-        static_attrs = {"schema": SCHEMA, "kind": "static", "cell_id": cell,
-                        "grid_id": grid_id, **spatial,
-                        "track": track, "swath": swath,
-                        "source_acquisition_id": acquisition_ids[0],
-                        "sampling_policy": "first_published_full_cell; repeat-pass origin/value differences accepted",
-                        "dem_provenance": processing.get("dem", {}),
-                        "source_band_attributes": dem_attrs}
-        terrain_id = fingerprint(static_attrs, {"elevation": data})
-        static_attrs["asset_id"] = terrain_id
-        terrain = data_root / "terrain" / track / swath / f"{cell}.zarr"
-        static_fields = {
-            "elevation": (data, ("y", "x"), {"unit": "m", **dem_attrs}),
-            "valid": (_finite(data, dem_attrs), ("y", "x"), {}),
-            **{k: v for k, v in fields.items() if k in {"x", "y"}},
-        }
-        shared_terrain(terrain, static_attrs, static_fields)
-        attrs_out["terrain_ref"] = relative_asset(terrain, dataset)
-    # Observation samples/metadata remain immutable. Terrain sharing follows
-    # the explicit repeat-pass policy above, without moving observation pixels.
-    field_metadata = {
-        name: {"dimensions": dims, "attributes": field_attrs}
-        for name, (_, dims, field_attrs) in fields.items()
-    }
-    asset_id = fingerprint(
-        {"attributes": attrs_out, "fields": field_metadata},
-        {k: v[0] for k, v in fields.items()},
-    )
-    attrs_out["asset_id"] = asset_id
-    from sarpyx.utils.timeseries_metadata import write_metadata_sidecar
-    sidecar_rows = list(metadata)
-    for name, value in (
-        ("asset_id", asset_id), ("processing_fingerprint", attrs_out["processing_fingerprint"]),
-        ("cell_id", cell), ("swath", swath), ("grid_id", grid_id),
-        ("terrain_ref", attrs_out.get("terrain_ref")),
-        ("processing", json.dumps(processing, sort_keys=True)),
-    ):
-        sidecar_rows.append({
-            "role": kind, "observation_id": identity, "section": "publication",
-            "record_index": 0, "field": name, "value": value,
-        })
-    # Check both parts for collisions; neither may silently replace a version.
-    if sidecar.exists():
-        write_metadata_sidecar(sidecar, sidecar_rows)
-    write_store(target, attrs_out, fields)
-    write_metadata_sidecar(sidecar, sidecar_rows)
-    return {"cell_id": cell, "swath": swath, "kind": kind, "observation_id": identity,
-             "asset_id": asset_id, "uri": relative_asset(target, dataset),
-             "metadata_uri": relative_asset(sidecar, dataset),
-             "terrain_uri": attrs_out.get("terrain_ref"),
-             "processing_fingerprint": attrs_out["processing_fingerprint"],
-             "product_name": acquisition_ids[0] if kind == "acquisition" else None,
-             "master_product_name": acquisition_ids[0] if kind == "pair" else None,
-             "slave_product_name": acquisition_ids[1] if kind == "pair" else None,
-             "height": shape[0], "width": shape[1]}
-
-
-def load_observation(dataset, uri):
-    """Load one observation plus referenced metadata (arrays remain lazy Zarr arrays)."""
+def load_observation(dataset, asset_record):
+    """Load a selector-addressed shared observation; arrays stay lazy."""
     import pyarrow.parquet as pq
+    import pyarrow.dataset as ds
+    import pyarrow as pa
 
     dataset = Path(dataset)
-    group = zarr.open_group(str(dataset / uri), mode="r")
-    metadata = pq.read_table(dataset / group.attrs["metadata_ref"])
-    terrain = group.attrs.get("terrain_ref")
-    return {"data": group, "metadata": metadata,
-            "terrain": zarr.open_group(str(dataset / terrain), mode="r") if terrain else None}
+    record = dict(asset_record)
+    uri = record.get("uri")
+    if not uri:
+        raise ValueError("Indexed asset record has no store URI")
+    group = zarr.open_group(str(_safe_dataset_path(dataset, uri)), mode="r",
+                            use_consolidated=True)
+    sequence = record.get("sequence_index")
+    kind = record.get("kind")
+    slot = record.get("step_index") if kind == "acquisition" else record.get("edge_index")
+    dimension = 12 if kind == "acquisition" else 21
+    if (kind not in {"acquisition", "pair"} or sequence is None or slot is None
+            or not 0 <= int(sequence) < group["cell_id"].shape[0]
+            or not 0 <= int(slot) < dimension):
+        raise ValueError("Invalid selector for indexed acquisition/pair")
+    sequence, slot = int(sequence), int(slot)
+    if str(group["cell_id"][sequence]) != str(record.get("cell_id")):
+        raise ValueError("Index cell identity disagrees with shared coordinates")
+    if str(group["swath"][sequence]) != str(record.get("swath")):
+        raise ValueError("Index swath identity disagrees with shared coordinates")
+    if str(group["series_id"][sequence]) != str(record.get("series_id")):
+        raise ValueError("Index series identity disagrees with shared coordinates")
+    if str(group["modality_id"][sequence]) != str(record.get("modality_id")):
+        raise ValueError("Index modality identity disagrees with shared coordinates")
+    presence_name = "observation_present" if kind == "acquisition" else "pair_present"
+    if not bool(group[presence_name][sequence, slot]):
+        raise ValueError("Indexed slot is not present")
+    expected = (str(group["product_name"][sequence, slot]) if kind == "acquisition"
+                else f"{group['reference_product'][sequence, slot]}__"
+                     f"{group['secondary_product'][sequence, slot]}")
+    if expected != str(record.get("observation_id")):
+        raise ValueError("Index observation identity disagrees with stored coordinates")
+    metadata_name = ("acquisition_metadata.parquet" if kind == "acquisition"
+                     else "pair_metadata.parquet")
+    table = ds.dataset(str(_safe_dataset_path(dataset, f"S1/{metadata_name}")),
+                       format="parquet").to_table(filter=(
+        (ds.field("sequence_index") == sequence) &
+        (ds.field("step_index" if kind == "acquisition" else "edge_index") == slot)
+    ))
+    products = ([record.get("product_name")] if kind == "acquisition" else
+                [record.get("master_product_name"), record.get("slave_product_name")])
+    source_path = dataset / "S1/source_metadata.parquet"
+    source_table = (
+        ds.dataset(str(_safe_dataset_path(dataset, "S1/source_metadata.parquet")),
+                   format="parquet").to_table(
+            filter=ds.field("product_name").isin([name for name in products if name]))
+        if source_path.exists() else None
+    )
+    source_role = "acquisition" if kind == "acquisition" else None
+    metadata_rows = table.to_pylist()
+    for row in source_table.to_pylist() if source_table is not None else ():
+        role = (source_role if kind == "acquisition" else
+                "reference" if row["product_name"] == products[0] else "secondary")
+        metadata_rows.append({
+            **{key: value for key, value in row.items()
+               if key in {"observation_id", "section", "source", "record_index",
+                          "path", "unit", "field", "value", "numeric_value"}},
+            "role": role, "sequence_index": sequence,
+            "step_index": slot if kind == "acquisition" else None,
+            "edge_index": slot if kind == "pair" else None,
+            "terrain_sample_index": record.get("terrain_sample_index"),
+            "cell_id": record.get("cell_id"), "swath": record.get("swath"),
+        })
+    table = pa.Table.from_pylist(metadata_rows, schema=table.schema)
+    terrain = None
+    terrain_index = record.get("terrain_sample_index")
+    terrain_uri = record.get("terrain_uri")
+    if kind == "pair":
+        if terrain_index is not None or terrain_uri is not None:
+            raise ValueError("Pair records cannot address terrain")
+    elif terrain_index is not None:
+        if not terrain_uri:
+            raise ValueError("Terrain selector has no terrain store URI")
+        terrain_group = zarr.open_group(
+            str(_safe_dataset_path(dataset, terrain_uri)), mode="r",
+            use_consolidated=True)
+        terrain_index = int(terrain_index)
+        if not 0 <= terrain_index < terrain_group["cell_id"].shape[0]:
+            raise ValueError("Terrain selector is out of range")
+        if (not terrain_group["terrain_present"][terrain_index]
+                or str(terrain_group["cell_id"][terrain_index]) != str(record["cell_id"])
+                or str(terrain_group["track"][terrain_index]) !=
+                   str(group["track"][sequence, slot])
+                or str(terrain_group["swath"][terrain_index]) != str(record["swath"])
+                or int(terrain_group["epsg"][terrain_index]) != int(group["epsg"][sequence])
+                or not np.array_equal(terrain_group["transform"][terrain_index, :],
+                                      group["transform"][sequence, :])):
+            raise ValueError("Terrain identity or grid disagrees with acquisition")
+        terrain = {"data": terrain_group, "sample_index": terrain_index}
+    return {
+        "data": group, "metadata": table, "terrain": terrain,
+        "sequence_index": sequence,
+        "step_index": slot if kind == "acquisition" else None,
+        "edge_index": slot if kind == "pair" else None,
+    }
 
 
 def find_assets(dataset, cell_id, *, kind=None, swath=None, series_id=None, modality="S1"):
@@ -421,5 +449,13 @@ def find_assets(dataset, cell_id, *, kind=None, swath=None, series_id=None, moda
     predicate &= ds.field("modality") == modality
     table = ds.dataset(paths, format="parquet").to_table(filter=predicate)
     # Two observation batches can reference the same immutable asset.
-    unique = {row["uri"]: row for row in table.to_pylist()}
-    return sorted(unique.values(), key=lambda row: (row["observation_id"], row["swath"], row["asset_id"]))
+    unique = {}
+    for row in table.to_pylist():
+        address = (row["uri"], row.get("sequence_index"), row.get("step_index"),
+                   row.get("edge_index"), row.get("terrain_sample_index"))
+        unique[address] = row
+    return sorted(unique.values(), key=lambda row: (
+        row.get("step_index") if row.get("step_index") is not None else
+        row.get("edge_index") if row.get("edge_index") is not None else -1,
+        row["observation_id"], row["swath"], row["asset_id"],
+    ))

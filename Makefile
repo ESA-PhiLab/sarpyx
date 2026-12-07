@@ -48,6 +48,7 @@ pipeline: ## Run a single-product pipeline: PIPELINE=name INPUT=path
 	OUTPUT="$(OUTPUT)" \
 	CUTS_OUTDIR="$(CUTS_OUTDIR)" \
 	GRID_PATH="$(GRID_PATH)" \
+	SEQUENCE_PLAN="$(SEQUENCE_PLAN)" \
 	GPT_PATH="$(GPT_PATH)" \
 	PYTHON="$(PYTHON)" \
 	ENV_PREFIX="$(ENV_PREFIX)" \
@@ -62,6 +63,7 @@ pipeline-pair: ## Run a double-product pipeline: PIPELINE=name MASTER=path SLAVE
 	OUTPUT="$(OUTPUT)" \
 	CUTS_OUTDIR="$(CUTS_OUTDIR)" \
 	GRID_PATH="$(GRID_PATH)" \
+	SEQUENCE_PLAN="$(SEQUENCE_PLAN)" \
 	GPT_PATH="$(GPT_PATH)" \
 	PYTHON="$(PYTHON)" \
 	ENV_PREFIX="$(ENV_PREFIX)" \

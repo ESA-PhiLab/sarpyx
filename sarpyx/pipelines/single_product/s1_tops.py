@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from sarpyx.snapflow.runtime import PipelineStep
+from sarpyx.utils.timeseries_grid import snap_grid_alignment_params
 
 ####################################### DEBUG MODE                      #################################
 DEBUG=False
@@ -52,6 +53,7 @@ def steps(
     sentinel_tc_source_band: str | None = None,
     sentinel_subap_decompositions: list[int] | None = None,
     timeseries_output: bool = False,
+    timeseries_grid_resolution: float = DEFAULT_PIXEL_SPACING_M,
     sentinel_pdec_window_size: int = PDEC_PARAMS["window_size"],
 ):
     subap_params = dict(TOPS_SUBAP_PARAMS)
@@ -59,6 +61,8 @@ def steps(
     tc_params = {
         "map_projection": DEFAULT_MAP_PROJECTION,
         "pixel_spacing_in_meter": DEFAULT_PIXEL_SPACING_M,
+        **(snap_grid_alignment_params(timeseries_grid_resolution)
+           if timeseries_output else {}),
         "source_bands": [sentinel_tc_source_band] if sentinel_tc_source_band else None,
         "ordered_tops_bands": True,
         "split_polarimetric_resampling": True,
