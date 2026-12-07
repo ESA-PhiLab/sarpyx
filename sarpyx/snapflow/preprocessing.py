@@ -157,6 +157,7 @@ def run_sentinel_tops_pipeline(
     cuts_outdir=None,
     product_mode="S1TOPS",
     keep_intermediate=True,
+    timeseries_output=False,
     sentinel_pdec_window_size=5,
     **_,
 ):
@@ -167,6 +168,8 @@ def run_sentinel_tops_pipeline(
         orbit_continue_on_fail=orbit_continue_on_fail,
         sentinel_tc_source_band=sentinel_tc_source_band,
         sentinel_subap_decompositions=sentinel_subap_decompositions,
+        timeseries_output=timeseries_output,
+        timeseries_grid_resolution=float(_.get("timeseries_grid_resolution", 10.0)),
         sentinel_pdec_window_size=sentinel_pdec_window_size,
     )
     first_burst = sentinel_first_burst or s1_tops.DEFAULT_FIRST_BURST
@@ -203,6 +206,7 @@ def run_sentinel_tops_pipeline(
         sw_ctx.original_product = product_path
         sw_ctx.metadata.update(tiling_metadata)
         sw_ctx.metadata["swath"] = swath
+        sw_ctx.metadata["preserve_swath_tiles"] = timeseries_output
         sw_ctx.metadata["keep_intermediate"] = keep_intermediate
         if merge_func is not None:
             sw_ctx.metadata["merge_iq_into_pdec"] = merge_func
@@ -280,6 +284,8 @@ def run_sentinel_strip_pipeline(
             orbit_continue_on_fail=orbit_continue_on_fail,
             sentinel_tc_source_band=sentinel_tc_source_band,
             sentinel_subap_decompositions=sentinel_subap_decompositions,
+            timeseries_output=bool(_.get("timeseries_output", False)),
+            timeseries_grid_resolution=float(_.get("timeseries_grid_resolution", 10.0)),
             sentinel_pdec_window_size=sentinel_pdec_window_size,
         ),
     )

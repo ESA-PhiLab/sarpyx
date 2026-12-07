@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from sarpyx.hooks.worldsar import product_output_name
@@ -10,7 +11,7 @@ from sarpyx.utils.worldsar_h5 import normalize_expected_tile_geometries
 from sarpyx.snapflow import config
 from sarpyx.snapflow.footprint_wkt import resolve_tiling_wkt as _resolve_tiling_wkt
 from sarpyx.snapflow.gpt import run_gpt_op
-from sarpyx.snapflow.h5_quality import summarize_h5_raster_quality, summarize_zarr_raster_quality
+from sarpyx.snapflow.raster_quality import summarize_h5_raster_quality, summarize_zarr_raster_quality
 from sarpyx.snapflow.nisar_tiles import write_nisar_bbox_tile
 from sarpyx.snapflow.product import extract_product_id
 from sarpyx.snapflow.raster import _pixel_region_is_within_bounds, _read_geotransform, _read_raster_size, _update_h5_corners, _utm_bbox_to_pixel_region, _write_tile_subsets_from_dim, _write_tile_subsets_from_dim_rectangles
@@ -97,7 +98,7 @@ def _cut_single_tile(rect, product_path, cuts_dir, product_mode, gpt_memory, gpt
             tile_path = write_nisar_bbox_tile(product_path, tile_path, tile_name, grid_cell_utm_bbox(rect, epsg), tile_writer, pre_write_hook)
         else:
             epsg = int(rect["BL"]["properties"]["epsg"].split(":")[1])
-            utm_bbox = grid_cell_utm_bbox(rect, epsg)
+            utm_bbox = _timeseries_or_legacy_bbox(rect, epsg)
             region = _utm_bbox_to_pixel_region(utm_bbox, _read_geotransform(product_path))
             if not _pixel_region_is_within_bounds(region, _read_raster_size(product_path)):
                 raise ValueError(f"Pixel region {region} is outside raster bounds {_read_raster_size(product_path)[0]}x{_read_raster_size(product_path)[1]}.")
@@ -138,6 +139,23 @@ def _cut_single_tile(rect, product_path, cuts_dir, product_mode, gpt_memory, gpt
         ):
             return {"tile": tile_name, "status": "skipped", "reason": reason, "output_path": str(tile_path)}
         return {"tile": tile_name, "status": "failed", "reason": reason, "output_path": str(tile_path)}
+
+
+def _timeseries_or_legacy_bbox(rectangle, epsg):
+    """Use the snapped dataset lattice only for explicitly planned time series."""
+    if not os.environ.get("SEQUENCE_PLAN"):
+        return grid_cell_utm_bbox(rectangle, epsg)
+    from sarpyx.utils.timeseries_grid import CanonicalGrid
+
+    grid = CanonicalGrid.from_grid_feature(
+        rectangle["BL"],
+        resolution=float(os.environ.get("TIMESERIES_GRID_RESOLUTION", "10")),
+        height=int(os.environ.get("TIMESERIES_GRID_HEIGHT", "1000")),
+        width=int(os.environ.get("TIMESERIES_GRID_WIDTH", "1000")),
+    )
+    if grid.epsg != int(epsg):
+        raise ValueError("Timeseries canonical-grid EPSG differs from tile geometry")
+    return grid.bounds
 
 
 def _actual_tiles_from_run_results(results, cuts_dir, tile_writer):

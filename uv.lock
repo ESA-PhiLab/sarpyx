@@ -4345,7 +4345,7 @@ requires-dist = [
     { name = "torch", marker = "extra == 'torch'", specifier = ">=2.3,<3" },
     { name = "tqdm", marker = "extra == 'geo'", specifier = ">=4.66,<5" },
     { name = "wandb", marker = "extra == 'training'", specifier = ">=0.21.3,<1" },
-    { name = "zarr", specifier = ">=3,<4" },
+    { name = "zarr", specifier = ">=3.1.5,<4" },
 ]
 provides-extras = ["copernicus", "geo", "hf", "io", "notebook", "processing", "torch", "training", "ml", "viz", "all"]
 

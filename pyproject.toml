@@ -28,7 +28,7 @@ dependencies = [
     "rasterio>=1.5.0,<1.6; python_version >= '3.12'",
     "scipy>=1.11,<2",
     "shapely>=2,<3",
-    "zarr>=3,<4",
+    "zarr>=3.1.5,<4",
 ]
 
 [project.optional-dependencies]

@@ -1,3 +1,4 @@
+import json
 import os
 import subprocess
 import sys
@@ -194,6 +195,102 @@ def test_insar_pipeline_with_grid_does_not_require_product_wkt(monkeypatch, tmp_
     assert captured["metadata"]["grid_path"] == grid
     assert captured["metadata"]["cuts_outdir"] == tmp_path / "cuts"
     assert captured["metadata"]["tile_writer"] == "zarr"
+
+
+def test_sequence_plan_supplies_recipe_resolution_and_runtime_grid(monkeypatch, tmp_path: Path):
+    master = tmp_path / "master.SAFE"
+    slave = tmp_path / "slave.SAFE"
+    master.mkdir()
+    slave.mkdir()
+    plan = tmp_path / "sequence-plan.json"
+    plan.write_text(json.dumps({
+        "grid": {
+            "height": 1068, "width": 1068, "resolution_m": 20.0,
+            "lattice_origin_x_m": 0.0, "lattice_origin_y_m": 0.0,
+            "affine_convention": "GDAL pixel-edge, north-up",
+        },
+        "plans": [],
+    }))
+    captured = {}
+
+    def fake_run_insar_pipeline(master_path, slave_path, outdir, **kwargs):
+        captured["recipe"] = kwargs["recipe"]
+        captured["sequence_plan_env"] = os.environ.get("SEQUENCE_PLAN")
+        return Path(outdir) / "pair" / "tc.dim"
+
+    monkeypatch.setattr(pipeline_runner, "run_insar_pipeline", fake_run_insar_pipeline)
+    monkeypatch.delenv("SEQUENCE_PLAN", raising=False)
+    pipeline_runner.run_pipeline_target(
+        "s1_insar",
+        master=master,
+        slave=slave,
+        output_dir=tmp_path / "out",
+        params={"timeseries_output": True},
+        sequence_plan=plan,
+    )
+
+    terrain_correction = next(
+        step for step in captured["recipe"] if step.name == "TerrainCorrection"
+    )
+    assert terrain_correction.params["pixel_spacing_in_meter"] == 20.0
+    assert captured["sequence_plan_env"] == str(plan.resolve())
+    assert "SEQUENCE_PLAN" not in os.environ
+
+
+def test_timeseries_cutter_reads_dimensions_from_sequence_plan(monkeypatch, tmp_path: Path):
+    from sarpyx.snapflow.raster import _timeseries_bbox
+
+    plan = tmp_path / "sequence-plan.json"
+    plan.write_text(json.dumps({
+        "grid": {
+            "height": 1068, "width": 1068, "resolution_m": 20.0,
+            "lattice_origin_x_m": 0.0, "lattice_origin_y_m": 0.0,
+            "affine_convention": "GDAL pixel-edge, north-up",
+        },
+        "plans": [],
+    }))
+    monkeypatch.setenv("SEQUENCE_PLAN", str(plan))
+    monkeypatch.delenv("TIMESERIES_GRID_HEIGHT", raising=False)
+    monkeypatch.delenv("TIMESERIES_GRID_WIDTH", raising=False)
+    monkeypatch.delenv("TIMESERIES_GRID_RESOLUTION", raising=False)
+    feature = {
+        "properties": {"name": "cell", "epsg": "EPSG:32633"},
+        "geometry": {"type": "Point", "coordinates": [15.0, 41.0]},
+    }
+
+    xmin, ymin, xmax, ymax = _timeseries_bbox(feature, 32633)
+    assert xmax - xmin == 1068 * 20.0
+    assert ymax - ymin == 1068 * 20.0
+
+
+def test_pipeline_without_sequence_plan_keeps_legacy_tiling(monkeypatch, tmp_path: Path):
+    from sarpyx.snapflow.raster import _timeseries_bbox
+
+    master = tmp_path / "master.SAFE"
+    slave = tmp_path / "slave.SAFE"
+    master.mkdir()
+    slave.mkdir()
+    monkeypatch.setenv("SEQUENCE_PLAN", str(tmp_path / "stale-plan.json"))
+    feature = {
+        "properties": {"name": "cell", "epsg": "EPSG:32633"},
+        "geometry": {"type": "Point", "coordinates": [15.0, 41.0]},
+    }
+    captured = {}
+
+    def fake_run_insar_pipeline(master_path, slave_path, outdir, **kwargs):
+        captured["bbox"] = _timeseries_bbox(feature, 32633)
+        return Path(outdir) / "pair" / "tc.dim"
+
+    monkeypatch.setattr(pipeline_runner, "run_insar_pipeline", fake_run_insar_pipeline)
+    pipeline_runner.run_pipeline_target(
+        "s1_insar", master=master, slave=slave,
+        output_dir=tmp_path / "out",
+    )
+
+    xmin, ymin, xmax, ymax = captured["bbox"]
+    assert xmax - xmin == 10000.0
+    assert ymax - ymin == 10000.0
+    assert os.environ["SEQUENCE_PLAN"] == str(tmp_path / "stale-plan.json")
 
 
 def test_insar_pipeline_with_cuts_outdir_uses_default_grid(monkeypatch, tmp_path: Path):

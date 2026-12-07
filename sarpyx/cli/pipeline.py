@@ -30,6 +30,10 @@ def add_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--snap-userdir", dest="snap_userdir", type=str, default=None)
     parser.add_argument("--product-wkt", dest="product_wkt", type=str, default=None)
     parser.add_argument("--grid-path", dest="grid_path", type=str, default=None)
+    parser.add_argument(
+        "--sequence-plan", dest="sequence_plan", type=str, default=None,
+        help="Frozen timeseries plan; supplies timeseries grid settings to the recipe and tiler.",
+    )
     parser.add_argument("--cuts-outdir", dest="cuts_outdir", type=str, default=None)
     parser.add_argument("--tile-writer", dest="tile_writer", type=str, default="zarr")
     parser.add_argument("--keep-intermediate", dest="keep_intermediate", action=argparse.BooleanOptionalAction, default=True)
@@ -131,6 +135,7 @@ def run(args) -> int:
         snap_userdir=args.snap_userdir,
         product_wkt=args.product_wkt,
         grid_path=args.grid_path,
+        sequence_plan=args.sequence_plan,
         cuts_outdir=args.cuts_outdir,
         tile_writer=args.tile_writer,
         keep_intermediate=args.keep_intermediate,
