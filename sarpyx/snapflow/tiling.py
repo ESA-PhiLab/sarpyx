@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 
 from sarpyx.hooks.worldsar import product_output_name
@@ -88,7 +87,7 @@ def swath_splitter(swath, product_path, output_dir, gpt_memory=None, gpt_paralle
     )
 
 
-def _cut_single_tile(rect, product_path, cuts_dir, product_mode, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size=None, dimap_precut=False, tile_writer="zarr", pre_write_hook=None):
+def _cut_single_tile(rect, product_path, cuts_dir, product_mode, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size=None, dimap_precut=False, tile_writer="zarr", pre_write_hook=None, timeseries_grid_settings=None):
     tile_name = rect["BL"]["properties"]["name"]
     tile_writer = normalize_tile_writer(tile_writer)
     tile_path = tile_output_path(cuts_dir, tile_name, tile_writer)
@@ -98,7 +97,9 @@ def _cut_single_tile(rect, product_path, cuts_dir, product_mode, gpt_memory, gpt
             tile_path = write_nisar_bbox_tile(product_path, tile_path, tile_name, grid_cell_utm_bbox(rect, epsg), tile_writer, pre_write_hook)
         else:
             epsg = int(rect["BL"]["properties"]["epsg"].split(":")[1])
-            utm_bbox = _timeseries_or_legacy_bbox(rect, epsg)
+            utm_bbox = _timeseries_or_legacy_bbox(
+                rect, epsg, timeseries_grid_settings,
+            )
             region = _utm_bbox_to_pixel_region(utm_bbox, _read_geotransform(product_path))
             if not _pixel_region_is_within_bounds(region, _read_raster_size(product_path)):
                 raise ValueError(f"Pixel region {region} is outside raster bounds {_read_raster_size(product_path)[0]}x{_read_raster_size(product_path)[1]}.")
@@ -141,17 +142,17 @@ def _cut_single_tile(rect, product_path, cuts_dir, product_mode, gpt_memory, gpt
         return {"tile": tile_name, "status": "failed", "reason": reason, "output_path": str(tile_path)}
 
 
-def _timeseries_or_legacy_bbox(rectangle, epsg):
-    """Use the snapped dataset lattice only for explicitly planned time series."""
-    if not os.environ.get("SEQUENCE_PLAN"):
+def _timeseries_or_legacy_bbox(rectangle, epsg, timeseries_grid_settings=None):
+    """Use canonical bounds only when explicit timeseries grid settings exist."""
+    if timeseries_grid_settings is None:
         return grid_cell_utm_bbox(rectangle, epsg)
     from sarpyx.utils.timeseries_grid import CanonicalGrid
 
     grid = CanonicalGrid.from_grid_feature(
         rectangle["BL"],
-        resolution=float(os.environ.get("TIMESERIES_GRID_RESOLUTION", "10")),
-        height=int(os.environ.get("TIMESERIES_GRID_HEIGHT", "1000")),
-        width=int(os.environ.get("TIMESERIES_GRID_WIDTH", "1000")),
+        resolution=float(timeseries_grid_settings["resolution_m"]),
+        height=int(timeseries_grid_settings["height"]),
+        width=int(timeseries_grid_settings["width"]),
     )
     if grid.epsg != int(epsg):
         raise ValueError("Timeseries canonical-grid EPSG differs from tile geometry")
@@ -186,10 +187,14 @@ def _run_tiling(
     output_name=None,
     direct_cuts_dir=False,
     report_outdir=None,
+    timeseries_grid_settings=None,
 ):
     if grid_geoj_path is None or not Path(grid_geoj_path).exists():
         raise FileNotFoundError(f"grid_10km.geojson does not exist: {grid_geoj_path}")
-    rectangles = select_intersecting_grid_rectangles(product_wkt, grid_geoj_path)
+    rectangles = select_intersecting_grid_rectangles(
+        product_wkt, grid_geoj_path,
+        timeseries_grid_settings=timeseries_grid_settings,
+    )
     if not rectangles:
         raise ValueError("No rectangles formed; check WKT coverage and grid alignment.")
     name = output_name or (extract_product_id(intermediate_product.as_posix()) if product_mode != "NISAR" else intermediate_product.stem)
@@ -211,12 +216,27 @@ def _run_tiling(
         dimap_precut = False
         if product_mode != "NISAR" and Path(group_product).suffix.lower() == ".dim":
             try:
-                _write_tile_subsets_from_dim_rectangles(group_product, group_rectangles, cuts_dir, tile_writer=tile_writer, pre_write_hook=pre_write_hook)
+                _write_tile_subsets_from_dim_rectangles(
+                    group_product, group_rectangles, cuts_dir,
+                    tile_writer=tile_writer, pre_write_hook=pre_write_hook,
+                    timeseries_grid_settings=timeseries_grid_settings,
+                )
                 dimap_precut = True
             except Exception as exc:
                 print(f"Direct DIMAP {tile_writer} batch cut failed for EPSG:{epsg}: {exc}. Falling back to per-tile cuts.")
         for rect in group_rectangles:
-            result = _cut_single_tile(rect, group_product, cuts_dir, product_mode, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, dimap_precut, tile_writer, pre_write_hook)
+            cut_args = (
+                rect, group_product, cuts_dir, product_mode, gpt_memory,
+                gpt_parallelism, gpt_timeout, gpt_cache_size, dimap_precut,
+                tile_writer, pre_write_hook,
+            )
+            if timeseries_grid_settings is None:
+                result = _cut_single_tile(*cut_args)
+            else:
+                result = _cut_single_tile(
+                    *cut_args,
+                    timeseries_grid_settings=timeseries_grid_settings,
+                )
             result["epsg"] = epsg
             result["intermediate_product"] = str(group_product)
             results.append(result)

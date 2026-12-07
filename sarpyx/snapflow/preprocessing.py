@@ -37,6 +37,7 @@ def _tiling_metadata(
     pre_write_hook=None,
     report_outdir=None,
     product_name=None,
+    timeseries_grid_settings=None,
 ) -> dict:
     if grid_path is None or cuts_outdir is None or product_mode is None:
         return {}
@@ -54,6 +55,8 @@ def _tiling_metadata(
         metadata["report_outdir"] = report_outdir
     if product_name is not None:
         metadata["product_name"] = product_name
+    if timeseries_grid_settings is not None:
+        metadata["timeseries_grid_settings"] = dict(timeseries_grid_settings)
     return metadata
 
 
@@ -188,6 +191,7 @@ def run_sentinel_tops_pipeline(
         _.get("pre_write_hook"),
         _.get("report_outdir"),
         _.get("product_name"),
+        _.get("timeseries_grid_settings"),
     )
     processing_root = (
         _create_isolated_preprocessing_root(output_dir, _.get("preprocessing_root_name"))
@@ -266,7 +270,12 @@ def run_sentinel_strip_pipeline(
     **_,
 ):
     gpt_kwargs = _gpt_kwargs(gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size)
-    metadata = _tiling_metadata(product_wkt, grid_path, cuts_outdir, product_mode, gpt_kwargs, _.get("tile_writer", "zarr"), _.get("pre_write_hook"), _.get("report_outdir"), _.get("product_name"))
+    metadata = _tiling_metadata(
+        product_wkt, grid_path, cuts_outdir, product_mode, gpt_kwargs,
+        _.get("tile_writer", "zarr"), _.get("pre_write_hook"),
+        _.get("report_outdir"), _.get("product_name"),
+        _.get("timeseries_grid_settings"),
+    )
     if merge_func is not None:
         metadata["merge_iq_into_pdec"] = merge_func
     ctx = make_context(

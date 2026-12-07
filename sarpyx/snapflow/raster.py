@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import xml.etree.ElementTree as ET
 import shutil
-from functools import lru_cache
 from pathlib import Path
 
 import h5py
@@ -73,34 +72,32 @@ def _feature_with_coords(template: dict, lon: float, lat: float) -> dict:
     return feature
 
 
-@lru_cache(maxsize=8)
-def _read_sequence_grid_settings(sequence_plan: str) -> dict:
-    from sarpyx.utils.timeseries_grid import read_plan_grid
-
-    _, grid_settings = read_plan_grid(sequence_plan)
-    return grid_settings
-
-
-def _timeseries_bbox(feature: dict, epsg: int):
-    import os
-    sequence_plan = os.environ.get("SEQUENCE_PLAN")
-    if not sequence_plan:
+def _timeseries_bbox(
+    feature: dict,
+    epsg: int,
+    timeseries_grid_settings: dict | None = None,
+):
+    if timeseries_grid_settings is None:
         from sarpyx.utils.geos import grid_cell_utm_bbox
         return grid_cell_utm_bbox({"BL": feature}, epsg)
     from sarpyx.utils.timeseries_grid import canonical_bbox
 
-    grid_settings = _read_sequence_grid_settings(sequence_plan)
     return canonical_bbox(
         feature,
-        resolution=float(grid_settings["resolution_m"]),
-        height=grid_settings["height"],
-        width=grid_settings["width"],
+        resolution=float(timeseries_grid_settings["resolution_m"]),
+        height=timeseries_grid_settings["height"],
+        width=timeseries_grid_settings["width"],
     )
 
 
-def _rectangle_from_bl_anchor(bl_feature: dict) -> dict:
+def _rectangle_from_bl_anchor(
+    bl_feature: dict,
+    timeseries_grid_settings: dict | None = None,
+) -> dict:
     epsg = int(bl_feature["properties"]["epsg"].split(":")[1])
-    x_min, y_min, x_max, y_max = _timeseries_bbox(bl_feature, epsg)
+    x_min, y_min, x_max, y_max = _timeseries_bbox(
+        bl_feature, epsg, timeseries_grid_settings,
+    )
     transformer = pyproj.Transformer.from_crs(epsg, 4326, always_xy=True)
     bl_lon, bl_lat = transformer.transform(x_min, y_min)
     tl_lon, tl_lat = transformer.transform(x_min, y_max)
@@ -114,8 +111,14 @@ def _rectangle_from_bl_anchor(bl_feature: dict) -> dict:
     }
 
 
-def _fallback_rectangles_from_contained_points(contained: list[dict]) -> list[dict]:
-    return [_rectangle_from_bl_anchor(feature) for feature in contained]
+def _fallback_rectangles_from_contained_points(
+    contained: list[dict],
+    timeseries_grid_settings: dict | None = None,
+) -> list[dict]:
+    return [
+        _rectangle_from_bl_anchor(feature, timeseries_grid_settings)
+        for feature in contained
+    ]
 
 
 def _utm_bbox_to_pixel_region(utm_bbox: tuple, geotransform: tuple, *, strict=True) -> str:
@@ -287,8 +290,14 @@ def _write_h5_subsets_from_dim_rectangles(dim_path: Path, rectangles: list[dict]
     return _write_tile_subsets_from_dim_rectangles(dim_path, rectangles, cuts_dir, tile_writer="h5")
 
 
-def _write_tile_subsets_from_dim_rectangles(dim_path: Path, rectangles: list[dict], cuts_dir: Path, tile_writer: str = "h5", pre_write_hook: PreWriteHook | None = None) -> set[Path]:
-    import os
+def _write_tile_subsets_from_dim_rectangles(
+    dim_path: Path,
+    rectangles: list[dict],
+    cuts_dir: Path,
+    tile_writer: str = "h5",
+    pre_write_hook: PreWriteHook | None = None,
+    timeseries_grid_settings: dict | None = None,
+) -> set[Path]:
     geotransform = _read_geotransform(dim_path)
     raster_size = _read_raster_size(dim_path)
     subsets = []
@@ -296,8 +305,11 @@ def _write_tile_subsets_from_dim_rectangles(dim_path: Path, rectangles: list[dic
         tile_name = rect["BL"]["properties"]["name"]
         epsg = int(rect["BL"]["properties"]["epsg"].split(":")[1])
         region = _utm_bbox_to_pixel_region(
-            _timeseries_bbox(rect["BL"], epsg), geotransform,
-            strict=bool(os.environ.get("SEQUENCE_PLAN")),
+            _timeseries_bbox(
+                rect["BL"], epsg, timeseries_grid_settings,
+            ),
+            geotransform,
+            strict=timeseries_grid_settings is not None,
         )
         if _pixel_region_is_within_bounds(region, raster_size):
             subsets.append((region, tile_output_path(cuts_dir, tile_name, tile_writer), tile_name))

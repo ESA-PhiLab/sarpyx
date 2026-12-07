@@ -202,6 +202,8 @@ def test_sequence_plan_supplies_recipe_resolution_and_runtime_grid(monkeypatch, 
     slave = tmp_path / "slave.SAFE"
     master.mkdir()
     slave.mkdir()
+    grid_path = tmp_path / "grid.geojson"
+    grid_path.write_text("{}")
     plan = tmp_path / "sequence-plan.json"
     plan.write_text(json.dumps({
         "grid": {
@@ -215,7 +217,7 @@ def test_sequence_plan_supplies_recipe_resolution_and_runtime_grid(monkeypatch, 
 
     def fake_run_insar_pipeline(master_path, slave_path, outdir, **kwargs):
         captured["recipe"] = kwargs["recipe"]
-        captured["sequence_plan_env"] = os.environ.get("SEQUENCE_PLAN")
+        captured["metadata"] = kwargs["metadata"]
         return Path(outdir) / "pair" / "tc.dim"
 
     monkeypatch.setattr(pipeline_runner, "run_insar_pipeline", fake_run_insar_pipeline)
@@ -225,6 +227,8 @@ def test_sequence_plan_supplies_recipe_resolution_and_runtime_grid(monkeypatch, 
         master=master,
         slave=slave,
         output_dir=tmp_path / "out",
+        grid_path=grid_path,
+        cuts_outdir=tmp_path / "cuts",
         params={"timeseries_output": True},
         sequence_plan=plan,
     )
@@ -233,38 +237,40 @@ def test_sequence_plan_supplies_recipe_resolution_and_runtime_grid(monkeypatch, 
         step for step in captured["recipe"] if step.name == "TerrainCorrection"
     )
     assert terrain_correction.params["pixel_spacing_in_meter"] == 20.0
-    assert captured["sequence_plan_env"] == str(plan.resolve())
-    assert "SEQUENCE_PLAN" not in os.environ
+    assert captured["metadata"]["timeseries_grid_settings"]["height"] == 1068
+    assert captured["metadata"]["timeseries_grid_settings"]["resolution_m"] == 20.0
 
 
-def test_timeseries_cutter_reads_dimensions_from_sequence_plan(monkeypatch, tmp_path: Path):
+def test_timeseries_selection_and_cutter_receive_explicit_grid_settings():
     from sarpyx.snapflow.raster import _timeseries_bbox
+    from sarpyx.snapflow.tile_selection import _grid_cell_rectangle
+    from sarpyx.snapflow.tiling import _timeseries_or_legacy_bbox
 
-    plan = tmp_path / "sequence-plan.json"
-    plan.write_text(json.dumps({
-        "grid": {
-            "height": 1068, "width": 1068, "resolution_m": 20.0,
-            "lattice_origin_x_m": 0.0, "lattice_origin_y_m": 0.0,
-            "affine_convention": "GDAL pixel-edge, north-up",
-        },
-        "plans": [],
-    }))
-    monkeypatch.setenv("SEQUENCE_PLAN", str(plan))
-    monkeypatch.delenv("TIMESERIES_GRID_HEIGHT", raising=False)
-    monkeypatch.delenv("TIMESERIES_GRID_WIDTH", raising=False)
-    monkeypatch.delenv("TIMESERIES_GRID_RESOLUTION", raising=False)
+    grid_settings = {
+        "height": 1068, "width": 1068, "resolution_m": 20.0,
+        "lattice_origin_x_m": 0.0, "lattice_origin_y_m": 0.0,
+        "affine_convention": "GDAL pixel-edge, north-up",
+    }
     feature = {
         "properties": {"name": "cell", "epsg": "EPSG:32633"},
         "geometry": {"type": "Point", "coordinates": [15.0, 41.0]},
     }
 
-    xmin, ymin, xmax, ymax = _timeseries_bbox(feature, 32633)
+    rectangle = _grid_cell_rectangle(
+        feature, timeseries_grid_settings=grid_settings,
+    )
+    xmin, ymin, xmax, ymax = _timeseries_bbox(
+        rectangle["BL"], 32633, grid_settings,
+    )
     assert xmax - xmin == 1068 * 20.0
     assert ymax - ymin == 1068 * 20.0
+    assert _timeseries_or_legacy_bbox(
+        rectangle, 32633, grid_settings,
+    ) == (xmin, ymin, xmax, ymax)
 
 
 def test_pipeline_without_sequence_plan_keeps_legacy_tiling(monkeypatch, tmp_path: Path):
-    from sarpyx.snapflow.raster import _timeseries_bbox
+    from sarpyx.snapflow.tiling import _timeseries_or_legacy_bbox
 
     master = tmp_path / "master.SAFE"
     slave = tmp_path / "slave.SAFE"
@@ -278,7 +284,10 @@ def test_pipeline_without_sequence_plan_keeps_legacy_tiling(monkeypatch, tmp_pat
     captured = {}
 
     def fake_run_insar_pipeline(master_path, slave_path, outdir, **kwargs):
-        captured["bbox"] = _timeseries_bbox(feature, 32633)
+        captured["bbox"] = _timeseries_or_legacy_bbox(
+            {"BL": feature}, 32633,
+        )
+        captured["metadata"] = kwargs["metadata"]
         return Path(outdir) / "pair" / "tc.dim"
 
     monkeypatch.setattr(pipeline_runner, "run_insar_pipeline", fake_run_insar_pipeline)
@@ -290,6 +299,7 @@ def test_pipeline_without_sequence_plan_keeps_legacy_tiling(monkeypatch, tmp_pat
     xmin, ymin, xmax, ymax = captured["bbox"]
     assert xmax - xmin == 10000.0
     assert ymax - ymin == 10000.0
+    assert "timeseries_grid_settings" not in captured["metadata"]
     assert os.environ["SEQUENCE_PLAN"] == str(tmp_path / "stale-plan.json")
 
 
