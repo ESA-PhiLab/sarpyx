@@ -73,53 +73,16 @@ def _feature_with_coords(template: dict, lon: float, lat: float) -> dict:
     return feature
 
 
-def _timeseries_bbox(
-    feature: dict,
-    epsg: int,
-    timeseries_grid_settings: dict | None = None,
-):
-    if timeseries_grid_settings is None:
-        from sarpyx.utils.geos import grid_cell_utm_bbox
-        return grid_cell_utm_bbox({"BL": feature}, epsg)
-    from sarpyx.utils.timeseries_grid import canonical_bbox
+def _official_grid_from_rectangle(rectangle):
+    from sarpyx.utils.timeseries_grid import grid_from_plan_record
 
-    return canonical_bbox(
-        feature,
-        resolution=float(timeseries_grid_settings["resolution_m"]),
-        height=timeseries_grid_settings["height"],
-        width=timeseries_grid_settings["width"],
-    )
-
-
-def _rectangle_from_bl_anchor(
-    bl_feature: dict,
-    timeseries_grid_settings: dict | None = None,
-) -> dict:
-    epsg = int(bl_feature["properties"]["epsg"].split(":")[1])
-    x_min, y_min, x_max, y_max = _timeseries_bbox(
-        bl_feature, epsg, timeseries_grid_settings,
-    )
-    transformer = pyproj.Transformer.from_crs(epsg, 4326, always_xy=True)
-    bl_lon, bl_lat = transformer.transform(x_min, y_min)
-    tl_lon, tl_lat = transformer.transform(x_min, y_max)
-    tr_lon, tr_lat = transformer.transform(x_max, y_max)
-    br_lon, br_lat = transformer.transform(x_max, y_min)
-    return {
-        "TL": _feature_with_coords(bl_feature, tl_lon, tl_lat),
-        "TR": _feature_with_coords(bl_feature, tr_lon, tr_lat),
-        "BR": _feature_with_coords(bl_feature, br_lon, br_lat),
-        "BL": _feature_with_coords(bl_feature, bl_lon, bl_lat),
-    }
-
-
-def _fallback_rectangles_from_contained_points(
-    contained: list[dict],
-    timeseries_grid_settings: dict | None = None,
-) -> list[dict]:
-    return [
-        _rectangle_from_bl_anchor(feature, timeseries_grid_settings)
-        for feature in contained
-    ]
+    try:
+        record = rectangle["BL"]["properties"]["_official_grid"]
+    except (KeyError, TypeError) as error:
+        raise ValueError(
+            "Tile rectangle is missing its frozen official Major TOM grid record"
+        ) from error
+    return grid_from_plan_record(record)
 
 
 def _utm_bbox_to_pixel_region(utm_bbox: tuple, geotransform: tuple, *, strict=True) -> str:
@@ -298,21 +261,26 @@ def _write_tile_subsets_from_dim_rectangles(
     cuts_dir: Path,
     tile_writer: str = "h5",
     pre_write_hook: PreWriteHook | None = None,
-    timeseries_grid_settings: dict | None = None,
 ) -> set[Path]:
     geotransform = _read_geotransform(dim_path)
+    source_crs = pyproj.CRS.from_wkt(_read_crs_wkt(dim_path))
     raster_size = _read_raster_size(dim_path)
     subsets = []
     for rect in rectangles:
         tile_name = rect["BL"]["properties"]["name"]
-        epsg = int(rect["BL"]["properties"]["epsg"].split(":")[1])
-        region = _utm_bbox_to_pixel_region(
-            _timeseries_bbox(
-                rect["BL"], epsg, timeseries_grid_settings,
-            ),
-            geotransform,
-            strict=timeseries_grid_settings is not None,
-        )
+        grid = _official_grid_from_rectangle(rect)
+        if source_crs != grid.crs:
+            raise ValueError(f"Source raster CRS differs from official cell {grid.grid_cell}")
+        region = _utm_bbox_to_pixel_region(grid.bounds, geotransform, strict=True)
+        col, row, width, height = (int(value) for value in region.split(","))
+        actual_transform = _tile_transform(geotransform, region)
+        if (width, height) != (grid.width, grid.height) or any(
+            abs(actual - expected) > 1e-7
+            for actual, expected in zip(actual_transform, grid.affine)
+        ):
+            raise ValueError(
+                f"Source raster lattice does not exactly match official cell {grid.grid_cell}"
+            )
         if _pixel_region_is_within_bounds(region, raster_size):
             subsets.append((region, tile_output_path(cuts_dir, tile_name, tile_writer), tile_name))
     return set(_write_tile_subsets_from_dim(dim_path, subsets, tile_writer=tile_writer, pre_write_hook=pre_write_hook)) if subsets else set()

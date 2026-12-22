@@ -341,15 +341,39 @@ def load_observation(dataset, asset_record):
         raise ValueError("Indexed asset record has no store URI")
     group = zarr.open_group(str(_safe_dataset_path(dataset, uri)), mode="r",
                             use_consolidated=True)
+    cell = str(record.get("cell_id", ""))
+    frozen_grid = group.attrs.get("grid_records", {}).get(cell)
+    if not isinstance(frozen_grid, dict):
+        raise ValueError(f"Index cell identity {cell} has no official grid record in store")
+    provenance = group.attrs.get("grid_provenance") or {}
+    from sarpyx.utils.timeseries_grid import GRID_REVISION, GRID_SHA256
+
+    expected_transform = json.loads(record.get("grid_transform_gdal") or "null")
+    if (record.get("grid_source_identity") != frozen_grid.get("source_identity")
+            or int(record.get("grid_epsg", -1)) != int(frozen_grid.get("epsg", -2))
+            or int(record.get("grid_height", -1)) != int(frozen_grid.get("height", -2))
+            or int(record.get("grid_width", -1)) != int(frozen_grid.get("width", -2))
+            or expected_transform != frozen_grid.get("transform_gdal")
+            or record.get("grid_revision") != GRID_REVISION
+            or provenance.get("revision") != GRID_REVISION
+            or provenance.get("sha256") != GRID_SHA256):
+        raise ValueError("Index official grid identity disagrees with shared store")
     sequence = record.get("sequence_index")
     kind = record.get("kind")
     slot = record.get("step_index") if kind == "acquisition" else record.get("edge_index")
-    dimension = 12 if kind == "acquisition" else 21
     if (kind not in {"acquisition", "pair"} or sequence is None or slot is None
-            or not 0 <= int(sequence) < group["cell_id"].shape[0]
-            or not 0 <= int(slot) < dimension):
+            or not 0 <= int(sequence) < group["cell_id"].shape[0]):
         raise ValueError("Invalid selector for indexed acquisition/pair")
     sequence, slot = int(sequence), int(slot)
+    x0, dx, rx, y0, ry, dy = expected_transform
+    if (int(group["epsg"][sequence]) != int(frozen_grid["epsg"])
+            or not np.array_equal(
+                group["transform"][sequence, :], (dx, rx, x0, ry, dy, y0),
+            )):
+        raise ValueError("Stored sequence geometry disagrees with official grid")
+    count_name = "step_count" if kind == "acquisition" else "edge_count"
+    if not 0 <= slot < int(group[count_name][sequence]):
+        raise ValueError("Invalid slot selector for this acquisition/pair sequence")
     if str(group["cell_id"][sequence]) != str(record.get("cell_id")):
         raise ValueError("Index cell identity disagrees with shared coordinates")
     if str(group["swath"][sequence]) != str(record.get("swath")):

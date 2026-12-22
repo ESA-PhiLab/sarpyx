@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -75,7 +74,7 @@ def resolve_gpt_path(gpt_path=None) -> str:
 
 
 GPT_PATH = _env("gpt_path", "GPT_PATH")
-GRID_PATH = _env("grid_path", "GRID_PATH")
+GRID_REGISTRY_PATH = _env("grid_registry_path", "GRID_REGISTRY_PATH")
 DB_DIR = _env("db_dir", "DB_DIR")
 CUTS_OUTDIR = _env("cuts_outdir", "OUTPUT_CUTS_DIR")
 BASE_PATH = _env("base_path", "BASE_PATH", default=str(PROJECT_ROOT))
@@ -88,7 +87,7 @@ db_indexing = True
 
 
 def apply_runtime_overrides(args) -> None:
-    global GPT_PATH, GRID_PATH, DB_DIR, SNAP_USERDIR
+    global GPT_PATH, GRID_REGISTRY_PATH, DB_DIR, SNAP_USERDIR
     if args.gpt_path:
         GPT_PATH = resolve_gpt_path(args.gpt_path)
     else:
@@ -96,8 +95,14 @@ def apply_runtime_overrides(args) -> None:
             GPT_PATH = resolve_gpt_path()
         except FileNotFoundError:
             GPT_PATH = _env("gpt_path", "GPT_PATH")
-    if args.grid_path:
-        GRID_PATH = args.grid_path
+    if getattr(args, "grid_path", None):
+        raise ValueError(
+            "--grid-path is retired for processing. Use --grid-registry during "
+            "automatic task preparation, then pass the generated task plan with "
+            "--sequence-plan."
+        )
+    if getattr(args, "grid_registry", None):
+        GRID_REGISTRY_PATH = args.grid_registry
     if args.db_dir:
         DB_DIR = args.db_dir
     if args.snap_userdir:
@@ -162,16 +167,3 @@ def resolve_db_dir(cuts_outdir=None) -> Path:
         print(f"DB_DIR not configured; defaulting to {db_dir}")
     db_dir.mkdir(parents=True, exist_ok=True)
     return db_dir
-
-
-def ensure_grid_file(grid_path: Path, base_path: Path) -> Path:
-    if grid_path.exists():
-        return grid_path
-    grid_dir = base_path / "grid"
-    grid_dir.mkdir(parents=True, exist_ok=True)
-    print(f"Grid file not found at {grid_path}. Generating grid_10km.geojson in {grid_dir}.")
-    subprocess.run([sys.executable, "-m", "sarpyx.utils.grid"], cwd=grid_dir, check=True)
-    generated = grid_dir / "grid_10km.geojson"
-    if not generated.exists():
-        raise FileNotFoundError(f"Grid generation completed, but {generated} was not created.")
-    return generated

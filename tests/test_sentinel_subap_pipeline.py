@@ -791,7 +791,7 @@ def test_run_tops_swath_tiling_uses_swath_specific_wkt(tmp_path: Path, monkeypat
 
     _run_tops_swath_tiling(
         product_wkt="FULL_WKT",
-        grid_geoj_path=tmp_path / "grid.geojson",
+        official_cells={"cell-a": {"fixture": True}},
         product_path=tmp_path / "source.SAFE",
         intermediate=swath_products,
         cuts_outdir=tmp_path / "cuts",
@@ -860,7 +860,7 @@ def test_run_tops_swath_tiling_validates_existing_tiles_when_tiling_disabled(tmp
 
     _run_tops_swath_tiling(
         product_wkt="FULL_WKT",
-        grid_geoj_path=tmp_path / "grid.geojson",
+        official_cells={"cell-a": {"fixture": True}},
         product_path=tmp_path / "source.SAFE",
         intermediate=swath_products,
         cuts_outdir=tmp_path / "cuts",
@@ -912,7 +912,7 @@ def test_tiling_step_derives_wkt_when_metadata_has_no_product_wkt(tmp_path: Path
         original_product = tmp_path / "master.SAFE"
         gpt_kwargs = {"gpt_memory": None, "gpt_parallelism": None, "gpt_timeout": None, "gpt_cache_size": None}
         metadata = {
-            "grid_path": tmp_path / "grid.geojson",
+            "official_cells": {"cell-a": {"fixture": True}},
             "cuts_outdir": tmp_path / "cuts",
             "product_mode": "S1INSAR",
             "tile_writer": "zarr",
@@ -922,8 +922,8 @@ def test_tiling_step_derives_wkt_when_metadata_has_no_product_wkt(tmp_path: Path
         calls["resolve"] = (product_wkt, Path(source_product), Path(intermediate_product), product_mode, swath)
         return "POLYGON ((10 45, 10.1 45, 10.1 44.9, 10 44.9, 10 45))"
 
-    def fake_run_tiling(product_wkt, grid_path, source_product, intermediate_product, cuts_outdir, product_mode, **kwargs):
-        calls["tiling"] = (product_wkt, Path(grid_path), Path(source_product), Path(intermediate_product), Path(cuts_outdir), product_mode, kwargs)
+    def fake_run_tiling(product_wkt, official_cells, source_product, intermediate_product, cuts_outdir, product_mode, **kwargs):
+        calls["tiling"] = (product_wkt, official_cells, Path(source_product), Path(intermediate_product), Path(cuts_outdir), product_mode, kwargs)
         return {
             "name": "terrain_corrected",
             "cut_failed": False,
@@ -949,7 +949,7 @@ def test_tiling_step_derives_wkt_when_metadata_has_no_product_wkt(tmp_path: Path
     assert calls["resolve"] == (None, tmp_path / "master.SAFE", intermediate, "S1INSAR", None)
     assert calls["tiling"][:6] == (
         expected_wkt,
-        tmp_path / "grid.geojson",
+        {"cell-a": {"fixture": True}},
         tmp_path / "master.SAFE",
         intermediate,
         tmp_path / "cuts",
@@ -998,7 +998,7 @@ def test_finalize_tops_tiling_merges_swath_db_rows_with_product_name(tmp_path: P
 
     tiling_runtime_mod.finalize_tops_tiling(
         product_wkt="FULL_WKT",
-        grid_path=tmp_path / "grid.geojson",
+        official_cells={"cell-a": {"fixture": True}},
         cuts_outdir=tmp_path / "cuts",
         swath_products={"IW1": tmp_path / "IW1.dim", "IW2": tmp_path / "IW2.dim", "IW3": tmp_path / "IW3.dim"},
         swath_results=swath_results,
@@ -1077,7 +1077,7 @@ def test_run_tops_swath_tiling_raises_on_validation_failure(tmp_path: Path, monk
     with pytest.raises(RuntimeError, match="ZARR validation failed; report:"):
         _run_tops_swath_tiling(
             product_wkt="FULL_WKT",
-            grid_geoj_path=tmp_path / "grid.geojson",
+            official_cells={"cell-a": {"fixture": True}},
             product_path=tmp_path / "source.SAFE",
             intermediate=swath_products,
             cuts_outdir=tmp_path / "cuts",

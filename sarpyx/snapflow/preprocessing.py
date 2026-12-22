@@ -19,6 +19,47 @@ from sarpyx.snapflow.product import (
 from sarpyx.snapflow.runtime import PipelineStep, make_context, run_step, run_steps
 from sarpyx.snapflow.tiling_runtime import finalize_tops_tiling
 
+
+def _timeseries_swaths_intersecting_grid(product_path, swaths, official_cells):
+    from sarpyx.snapflow.tile_selection import fully_covered_official_cells
+    from sarpyx.utils.wkt_utils import sentinel1_swath_wkt_extractor_safe
+
+    requested = set()
+    for candidate_swath in swaths:
+        footprint = sentinel1_swath_wkt_extractor_safe(
+            product_path, candidate_swath, display_results=False, verbose=False,
+        )
+        if footprint and fully_covered_official_cells(footprint, official_cells):
+            requested.add(candidate_swath)
+    return requested
+
+
+def _timeseries_pair_swaths_intersecting_grid(
+    master_path, slave_path, swaths, official_cells, required_cells=(),
+):
+    from sarpyx.snapflow.tile_selection import fully_covered_official_cells
+    from sarpyx.utils.wkt_utils import sentinel1_swath_wkt_extractor_safe
+
+    required_cells = set(required_cells)
+    requested = set()
+    for swath in swaths:
+        endpoint_cells = []
+        for product in (master_path, slave_path):
+            footprint = sentinel1_swath_wkt_extractor_safe(
+                product, swath, display_results=False, verbose=False,
+            )
+            endpoint_cells.append(
+                fully_covered_official_cells(footprint, official_cells)
+                if footprint else set()
+            )
+        common_cells = endpoint_cells[0] & endpoint_cells[1]
+        if required_cells:
+            common_cells &= required_cells
+        if common_cells:
+            requested.add(swath)
+    return requested
+
+
 ISOLATED_PREPROCESSING_PREFIX = "worldsar_tmp_"
 _PREPROCESSING_ROOT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -37,12 +78,16 @@ def _tiling_metadata(
     pre_write_hook=None,
     report_outdir=None,
     product_name=None,
-    timeseries_grid_settings=None,
+    official_cells=None,
 ) -> dict:
-    if grid_path is None or cuts_outdir is None or product_mode is None:
+    if grid_path is not None and official_cells is None:
+        raise ValueError(
+            "Tiling requires resolved official-cell definitions; registry paths "
+            "are supported only during automatic task preparation."
+        )
+    if official_cells is None or cuts_outdir is None or product_mode is None:
         return {}
     metadata = {
-        "grid_path": grid_path,
         "cuts_outdir": cuts_outdir,
         "product_mode": product_mode,
         "gpt_kwargs": dict(gpt_kwargs or {}),
@@ -55,8 +100,7 @@ def _tiling_metadata(
         metadata["report_outdir"] = report_outdir
     if product_name is not None:
         metadata["product_name"] = product_name
-    if timeseries_grid_settings is not None:
-        metadata["timeseries_grid_settings"] = dict(timeseries_grid_settings)
+    metadata["official_cells"] = official_cells
     return metadata
 
 
@@ -157,6 +201,7 @@ def run_sentinel_tops_pipeline(
     merge_func=None,
     product_wkt=None,
     grid_path=None,
+    official_cells=None,
     cuts_outdir=None,
     product_mode="S1TOPS",
     keep_intermediate=True,
@@ -173,6 +218,7 @@ def run_sentinel_tops_pipeline(
         sentinel_subap_decompositions=sentinel_subap_decompositions,
         timeseries_output=timeseries_output,
         timeseries_grid_resolution=float(_.get("timeseries_grid_resolution", 10.0)),
+        official_cells=official_cells,
         sentinel_pdec_window_size=sentinel_pdec_window_size,
         sentinel_swath=sentinel_swath,
         sentinel_first_burst=sentinel_first_burst,
@@ -192,7 +238,7 @@ def run_sentinel_tops_pipeline(
         _.get("pre_write_hook"),
         _.get("report_outdir"),
         _.get("product_name"),
-        _.get("timeseries_grid_settings"),
+        official_cells,
     )
     processing_root = (
         _create_isolated_preprocessing_root(output_dir, _.get("preprocessing_root_name"))
@@ -200,7 +246,18 @@ def run_sentinel_tops_pipeline(
         else output_dir
     )
     base_ctx = make_context(product_path, processing_root, "BEAM-DIMAP", gpt_kwargs, create_operator=create_operator)
+    if timeseries_output and tiling_metadata and official_cells is not None:
+        requested = _timeseries_swaths_intersecting_grid(
+            product_path, swaths, official_cells,
+        )
+        if not requested:
+            raise RuntimeError(
+                f"No Sentinel-1 swath intersects the requested timeseries grid for {product_path}"
+            )
     for swath in swaths:
+        if (timeseries_output and tiling_metadata
+                and official_cells is not None and swath not in requested):
+            continue
         sw_ctx = make_context(
             Path(base_ctx.op.prod_path),
             processing_root / swath,
@@ -264,6 +321,7 @@ def run_sentinel_strip_pipeline(
     merge_func=None,
     product_wkt=None,
     grid_path=None,
+    official_cells=None,
     cuts_outdir=None,
     product_mode="S1STRIP",
     keep_intermediate=True,
@@ -275,7 +333,7 @@ def run_sentinel_strip_pipeline(
         product_wkt, grid_path, cuts_outdir, product_mode, gpt_kwargs,
         _.get("tile_writer", "zarr"), _.get("pre_write_hook"),
         _.get("report_outdir"), _.get("product_name"),
-        _.get("timeseries_grid_settings"),
+        official_cells,
     )
     if merge_func is not None:
         metadata["merge_iq_into_pdec"] = merge_func
@@ -296,6 +354,7 @@ def run_sentinel_strip_pipeline(
             sentinel_subap_decompositions=sentinel_subap_decompositions,
             timeseries_output=bool(_.get("timeseries_output", False)),
             timeseries_grid_resolution=float(_.get("timeseries_grid_resolution", 10.0)),
+            official_cells=official_cells,
             sentinel_pdec_window_size=sentinel_pdec_window_size,
         ),
     )

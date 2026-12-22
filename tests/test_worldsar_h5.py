@@ -374,33 +374,30 @@ def test_run_tiling_routes_rectangles_to_matching_epsg_products(tmp_path: Path, 
 
 
 def test_grid_cell_intersection_selection_keeps_edge_tiles(tmp_path: Path) -> None:
-    import json
-
     from shapely.geometry import Point, Polygon
 
-    from sarpyx.snapflow.tile_selection import _grid_cell_rectangle, select_intersecting_grid_rectangles
+    from sarpyx.snapflow.tile_selection import select_intersecting_grid_rectangles
+    from sarpyx.utils.timeseries_grid import grid_from_plan_record
 
-    feature = {
-        'type': 'Feature',
-        'properties': {'name': 'edge-tile', 'row': '461U', 'col': '101R', 'epsg': 'EPSG:32633'},
-        'geometry': {'type': 'Point', 'coordinates': [12.0, 41.5]},
-    }
-    rectangle = _grid_cell_rectangle(feature)
-    coords = {corner: rectangle[corner]['geometry']['coordinates'] for corner in ('TL', 'TR', 'BR', 'BL')}
+    fixture_path = Path(__file__).parent / "data" / "major_tom_pixel10m_fixture.json"
+    records = json.loads(fixture_path.read_text())["records"]
+    grid = grid_from_plan_record(records["486U_639L"])
+    polygon = grid.geographic_footprint
+    coords = list(polygon.exterior.coords)
     edge_polygon = Polygon([
-        coords['TL'],
-        coords['TR'],
-        coords['BR'],
-        ((coords['BR'][0] + coords['BL'][0]) / 2.0, (coords['BR'][1] + coords['BL'][1]) / 2.0),
-        ((coords['TL'][0] + coords['BL'][0]) / 2.0, (coords['TL'][1] + coords['BL'][1]) / 2.0),
+        coords[0], coords[1], coords[2],
+        ((coords[2][0] + coords[3][0]) / 2,
+         (coords[2][1] + coords[3][1]) / 2),
+        ((coords[0][0] + coords[3][0]) / 2,
+         (coords[0][1] + coords[3][1]) / 2),
     ])
-    assert not edge_polygon.contains(Point(*coords['BL']))
-    grid = tmp_path / 'grid.geojson'
-    grid.write_text(json.dumps({'type': 'FeatureCollection', 'features': [feature]}), encoding='utf-8')
-
-    selected = select_intersecting_grid_rectangles(edge_polygon.wkt, grid)
-
-    assert [item['BL']['properties']['name'] for item in selected] == ['edge-tile']
+    assert not edge_polygon.contains(Point(*coords[3]))
+    selected = select_intersecting_grid_rectangles(
+        edge_polygon.wkt, {grid.grid_cell: grid.to_plan_record()},
+    )
+    assert [item["BL"]["properties"]["name"] for item in selected] == [
+        "486U_639L"
+    ]
 
 
 def test_prepare_products_by_epsg_reruns_terrain_correction_from_pre_tc_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -134,88 +134,25 @@ def test_main_dispatches_to_run(monkeypatch: pytest.MonkeyPatch) -> None:
     assert calls[0].gpt_path == '/tmp/gpt'
 
 
-@pytest.mark.parametrize(("window_args", "pdec_window", "feature_window"), [
-    ([], 5, 5),
-    (["--sentinel-window-size", "3"], 3, 3),
-    (["--sentinel-subap-feature-window-size", "7"], 5, 7),
-])
-def test_run_defaults_outputs_next_to_input(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, window_args, pdec_window, feature_window,
-) -> None:
-    from sarpyx.snapflow import config
+def test_standalone_s1_registry_tiling_is_rejected_before_pipeline(tmp_path: Path) -> None:
     from sarpyx.snapflow import runner
 
     product = tmp_path / "product.SAFE"
     product.mkdir()
-    captured: dict[str, object] = {}
+    args = create_parser().parse_args(["--input", str(product)])
 
-    def fake_pipeline(product_path, output_dir, **kwargs):
-        captured["product_path"] = Path(product_path)
-        captured["output_dir"] = Path(output_dir)
-        captured["cuts_outdir"] = Path(kwargs["cuts_outdir"])
-        captured["grid_path"] = Path(kwargs["grid_path"])
-        captured["report_outdir"] = Path(kwargs["report_outdir"])
-        captured["product_name"] = kwargs["product_name"]
-        captured["tile_writer"] = kwargs["tile_writer"]
-        captured["pre_write_hook"] = kwargs["pre_write_hook"]
-        captured["keep_intermediate"] = kwargs["keep_intermediate"]
-        captured["pdec_window_size"] = kwargs["sentinel_pdec_window_size"]
-        (Path(output_dir) / "keep.txt").write_text("unrelated", encoding="utf-8")
-        out = Path(output_dir) / "tc.dim"
-        out.write_text("tc", encoding="utf-8")
-        return out
-
-    monkeypatch.setattr(runner, "infer_product_mode", lambda _path: "S1TOPS")
-    monkeypatch.setattr(runner, "resolve_product_wkt", lambda *_args: "POLYGON EMPTY")
-    monkeypatch.setitem(runner.ROUTER, "S1TOPS", fake_pipeline)
-    monkeypatch.setattr(config, "GRID_PATH", None)
-    monkeypatch.setattr(config, "CUTS_OUTDIR", None)
-    monkeypatch.setattr(config, "DB_DIR", None)
-    monkeypatch.setattr(config, "db_indexing", True)
-    monkeypatch.setattr(config, "ensure_grid_file", lambda grid_path, _base_path: grid_path)
-
-    args = create_parser().parse_args(["--input", str(product), *window_args])
-
-    assert runner.run(args) == 0
-    assert captured["output_dir"] == product.parent / "output"
-    assert captured["cuts_outdir"] == product.parent / "output" / "tiles"
-    assert captured["report_outdir"] == product.parent / "output" / "pdfs"
-    assert captured["product_name"] == "product.SAFE"
-    assert captured["tile_writer"] == "zarr"
-    assert callable(captured["pre_write_hook"])
-    assert captured["pre_write_hook"].subap_features.enabled is True
-    assert captured["pre_write_hook"].subap_features.window_size == feature_window
-    assert captured["pdec_window_size"] == pdec_window
-    assert captured["keep_intermediate"] is False
-    assert (product.parent / "output" / "db").is_dir()
-    assert (product.parent / "output" / "pdfs").is_dir()
-    assert not (product.parent / "output" / "tc.dim").exists()
-    assert (product.parent / "output" / "keep.txt").exists()
-    assert config.DB_DIR == str(product.parent / "output" / "db")
+    with pytest.raises(ValueError, match="Standalone registry-based WorldSAR tiling is retired"):
+        runner.run(args)
+    assert not (product.parent / "output").exists()
 
 
-def test_run_fails_fast_when_product_lock_is_held(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    import fcntl
-
-    from sarpyx.snapflow import config
+def test_standalone_runner_rejects_registry_route_before_lock_or_output(tmp_path: Path) -> None:
     from sarpyx.snapflow import runner
-    from sarpyx.snapflow.locks import worldsar_product_lock_path
 
     product = tmp_path / "product.SAFE"
     product.mkdir()
     output_dir = tmp_path / "output"
-    lock_path = worldsar_product_lock_path(product, output_dir)
-    lock_path.parent.mkdir(parents=True)
-    handle = lock_path.open("a+", encoding="utf-8")
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-    monkeypatch.setattr(config, "CUTS_OUTDIR", None)
-    monkeypatch.setattr(config, "DB_DIR", None)
-    monkeypatch.setattr(config, "db_indexing", True)
     args = create_parser().parse_args(["--input", str(product), "--output", str(output_dir)])
-
-    try:
-        with pytest.raises(RuntimeError, match="WorldSAR product lock is held"):
-            runner.run(args)
-    finally:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        handle.close()
+    with pytest.raises(ValueError, match="Standalone registry-based WorldSAR tiling is retired"):
+        runner.run(args)
+    assert not output_dir.exists()

@@ -3,15 +3,10 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
-from sarpyx.hooks.subap_features import SubapFeatureConfig
-from sarpyx.hooks.worldsar import make_worldsar_zarr_tile_hook, product_output_name
 from sarpyx.utils.worldsar_h5 import convert_tile_h5_to_zarr
 from sarpyx.snapflow import config
-from sarpyx.snapflow.locks import worldsar_product_lock
-from sarpyx.snapflow.tile_writers import normalize_tile_writer
 from sarpyx.pipelines.single_product import s1_tops
 from sarpyx.snapflow.preprocessing import (
     ISOLATED_PREPROCESSING_PREFIX,
@@ -22,7 +17,6 @@ from sarpyx.snapflow.preprocessing import (
     run_sentinel_tops_pipeline,
     run_tsx_csg_pipeline,
 )
-from sarpyx.snapflow.product import infer_product_mode, resolve_product_wkt
 from sarpyx.snapflow.runtime import PipelineContext, PipelineStep, run_step
 
 ROUTER = {
@@ -290,72 +284,9 @@ def run(args) -> int:
     if args.h5_to_zarr_only:
         _run_h5_to_zarr_only(product_path=product_path, output_path=args.output_dir, chunk_size=args.zarr_chunk_size, overwrite=args.overwrite_zarr)
         return 0
-    config.apply_runtime_overrides(args)
-    output_dir = config._expand_path(args.output_dir) if args.output_dir else _default_output_dir(product_path)
-    output_dir.mkdir(parents=True, exist_ok=True)
-    cuts_outdir_value = args.cuts_outdir or config.CUTS_OUTDIR
-    if not cuts_outdir_value:
-        cuts_outdir = output_dir / "tiles"
-    else:
-        cuts_outdir = config._expand_path(cuts_outdir_value)
-    cuts_outdir.mkdir(parents=True, exist_ok=True)
-    report_outdir = output_dir / "pdfs"
-    report_outdir.mkdir(parents=True, exist_ok=True)
-    if config.db_indexing:
-        db_dir = config._expand_path(config.DB_DIR) if config.DB_DIR else output_dir / "db"
-        config.DB_DIR = str(db_dir)
-        db_dir.mkdir(parents=True, exist_ok=True)
-    with worldsar_product_lock(product_path, output_dir, timeout=args.lock_timeout) as lock_path:
-        print(f"WorldSAR product lock: {lock_path}")
-        base_path = config._expand_path(config.BASE_PATH)
-        grid_path = config._expand_path(config.GRID_PATH) if config.GRID_PATH else base_path / "grid" / "grid_10km.geojson"
-        grid_path = config.ensure_grid_file(grid_path, base_path)
-        product_mode = infer_product_mode(product_path)
-        print(f"Inferred product mode: {product_mode}")
-        tile_writer = normalize_tile_writer(args.tile_writer)
-        product_name = product_output_name(product_path)
-        pre_write_hook = None
-        shared_window = getattr(args, "sentinel_window_size", None)
-        if product_mode.startswith("S1") and shared_window is not None and args.skip_preprocessing:
-            print("Reusing existing TC: --sentinel-window-size does not recompute its H-Alpha bands.")
-        if tile_writer == "zarr":
-            pre_write_hook = make_worldsar_zarr_tile_hook(
-                product_path,
-                product_mode=product_mode,
-                product_name=product_name,
-                chunk_size=tuple(args.zarr_chunk_size),
-                subap_features=SubapFeatureConfig(
-                    enabled=product_mode.startswith("S1"),
-                    window_size=shared_window or args.sentinel_subap_feature_window_size,
-                    window_sizes=tuple(getattr(args, "sentinel_subap_feature_window_sizes", None) or ()),
-                ),
-            )
-        product_wkt = resolve_product_wkt(args, product_path, product_mode)
-        gpt_kwargs = dict(gpt_memory=args.gpt_memory, gpt_parallelism=args.gpt_parallelism, gpt_timeout=args.gpt_timeout, gpt_cache_size=args.gpt_cache_size)
-        intermediate = _run_preprocessing(
-            product_path,
-            output_dir,
-            product_mode,
-            orbit_type=args.orbit_type,
-            orbit_continue_on_fail=args.orbit_continue_on_fail,
-            sentinel_swath=args.sentinel_swath,
-            sentinel_first_burst=args.sentinel_first_burst or s1_tops.DEFAULT_FIRST_BURST,
-            sentinel_last_burst=args.sentinel_last_burst or s1_tops.DEFAULT_LAST_BURST,
-            sentinel_tc_source_band=args.sentinel_tc_source_band,
-            sentinel_subap_decompositions=args.sentinel_subap_decompositions,
-            sentinel_pdec_window_size=shared_window or 5,
-            product_wkt=product_wkt,
-            grid_path=grid_path,
-            cuts_outdir=cuts_outdir,
-            tile_writer=tile_writer,
-            pre_write_hook=pre_write_hook,
-            report_outdir=report_outdir,
-            product_name=product_name,
-            preprocessing_root_name=args.preprocessing_root_name,
-            keep_intermediate=args.keep_intermediate,
-            skip=args.skip_preprocessing,
-            **gpt_kwargs,
-        )
-        if not args.keep_intermediate and not args.skip_preprocessing:
-            _cleanup_final_intermediates(intermediate, output_dir)
-    return 0
+    raise ValueError(
+        "Standalone registry-based WorldSAR tiling is retired. Processing must "
+        "receive resolved official-cell definitions from a generated task plan; "
+        "use --grid-registry during automatic preparation, then process with "
+        "--sequence-plan."
+    )

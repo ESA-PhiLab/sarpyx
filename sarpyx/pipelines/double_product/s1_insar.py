@@ -37,6 +37,7 @@ def steps(
     img_resampling_method: str = "BILINEAR_INTERPOLATION",
     unwrapped_resampling_method: str = "BILINEAR_INTERPOLATION",
     timeseries_grid_resolution: float = DEFAULT_PIXEL_SPACING_M,
+    official_cells=None,
 ):
     """Build the recipe; disabling DEM masking requires land-coverage preflight.
 
@@ -61,6 +62,11 @@ def steps(
     The floor changes solver weights only, and missing wrapped phase becomes
     zero radians. Measured coherence and wrapped interferograms are preserved.
     """
+    if timeseries_output and (
+        float(pixel_spacing_in_meter) != 10.0
+        or float(timeseries_grid_resolution) != 10.0
+    ):
+        raise ValueError("Official Major TOM timeseries output requires 10 m pixels")
     if snaphu_filter_alpha is not None and not 0 < snaphu_filter_alpha <= 1:
         raise ValueError("snaphu_filter_alpha must be in (0, 1]")
     if snaphu_coherence_floor is not None and not 0 < snaphu_coherence_floor < 1:
@@ -173,8 +179,8 @@ def steps(
                 "dem_name": dem_name,
                 "map_projection": map_projection,
                 "pixel_spacing_in_meter": pixel_spacing_in_meter,
-                **(snap_grid_alignment_params(timeseries_grid_resolution)
-                   if timeseries_output else {}),
+                  **(snap_grid_alignment_params(official_cells)
+                    if timeseries_output else {}),
                 "nodata_value_at_sea": nodata_value_at_sea,
                 "img_resampling_method": (img_resampling_method if snaphu_coherence_floor is None
                                           else unwrapped_resampling_method),

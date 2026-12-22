@@ -80,7 +80,10 @@ def add_worldsar_arguments(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="SNAP GPT executable override. Defaults to the active conda env SNAP install.",
     )
-    parser.add_argument("--grid-path", dest="grid_path", type=str, default=None)
+    parser.add_argument("--grid-registry", dest="grid_registry", type=str, default=None,
+                        help="Indexed pinned Major TOM pixel-10m registry")
+    parser.add_argument("--grid-path", dest="grid_path", type=str, default=None,
+                        help=argparse.SUPPRESS)
     parser.add_argument("--db-dir", dest="db_dir", type=str, default=None, help="Tile database directory. Defaults to <output>/db.")
     parser.add_argument("--gpt-memory", dest="gpt_memory", type=str, default="16G")
     parser.add_argument("--gpt-cache-size", dest="gpt_cache_size", type=str, default="8G")

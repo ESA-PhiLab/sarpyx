@@ -14,7 +14,7 @@ Environment:
   SLAVE          Slave product for pair pipelines
   OUTPUT         Output directory (default: outputs/make/$PIPELINE)
   CUTS_OUTDIR    Tile output directory (default: $OUTPUT/tiles)
-  GRID_PATH      Optional grid GeoJSON path
+  GRID_REGISTRY_PATH  Indexed pinned Major TOM pixel-10m registry
   SEQUENCE_PLAN  Optional frozen timeseries plan
   GPT_PATH       Optional SNAP GPT executable path
   PARAMS         Space-separated NAME=VALUE items for --param
@@ -34,7 +34,7 @@ fi
 pipeline="${PIPELINE:-s1_tops}"
 output="${OUTPUT:-outputs/make/${pipeline}}"
 cuts_outdir="${CUTS_OUTDIR:-${output}/tiles}"
-grid_path="${GRID_PATH:-}"
+grid_registry="${GRID_REGISTRY_PATH:-}"
 sequence_plan="${SEQUENCE_PLAN:-}"
 gpt_path="${GPT_PATH:-}"
 params="${PARAMS:-}"
@@ -71,7 +71,7 @@ case "${mode}" in
 esac
 
 [[ -n "${cuts_outdir}" ]] && cmd+=(--cuts-outdir "${cuts_outdir}")
-[[ -n "${grid_path}" ]] && cmd+=(--grid-path "${grid_path}")
+[[ -n "${grid_registry}" ]] && cmd+=(--grid-registry "${grid_registry}")
 [[ -n "${sequence_plan}" ]] && cmd+=(--sequence-plan "${sequence_plan}")
 [[ -n "${gpt_path}" ]] && cmd+=(--gpt-path "${gpt_path}")
 

@@ -26,12 +26,15 @@ import pyproj
 from sarpyx.utils.timeseries_metadata import (
     annotation_documents, metadata_rows, processed_documents, product_id,
 )
-from sarpyx.utils.timeseries_membership import MembershipIndex, pair_graph, update_dataset_index
+from sarpyx.utils.timeseries_membership import MembershipIndex, planned_edges, update_dataset_index
 from sarpyx.utils.timeseries_integrity import dataset_lock, verify_checksums, write_checksums
 from sarpyx.utils.timeseries_metadata import METADATA_SCHEMA, SOURCE_METADATA_SCHEMA, merge_source_metadata
 from sarpyx.utils.timeseries_shared import (allocate_sequence, allocate_terrain, consolidate_store, create_shared_store, publish_slot, publish_terrain, register_optional_array, write_optional_slot)
 from sarpyx.utils.timeseries import fingerprint, normalized_fields, terrain_track
-from sarpyx.utils.timeseries_grid import CanonicalGrid, read_plan_grid
+from sarpyx.utils.timeseries_grid import (
+    GRID_REVISION, SNAP_ALIGNMENT_CONVENTION, OfficialCellGrid,
+    grid_from_plan_record, read_plan_grid,
+)
 
 
 @dataclass
@@ -48,12 +51,15 @@ class PublicationOptions:
     dataset: Path
     database: Path
     pairs: Path
-    grid: Path
     kind: str
     product: tuple[Path, ...]
     run_id: str
     swath: str | None = None
     use_esd: bool = True
+    pair_aoi_wkt: str | None = None
+    pair_map_projection: str | None = None
+    snaphu_coherence_floor: float | None = None
+    unwrapped_resampling_method: str | None = None
     required_cell: tuple[str, ...] = ()
     discard_intermediates: bool = False
     sequence_plan: Path | None = None
@@ -61,13 +67,46 @@ class PublicationOptions:
     def __post_init__(self):
         if self.kind not in {"acquisition", "pair"}:
             raise ValueError("kind must be acquisition or pair")
-        for name in ("tiles", "run_dir", "dataset", "database", "pairs", "grid"):
+        for name in ("tiles", "run_dir", "dataset", "database", "pairs"):
             setattr(self, name, Path(getattr(self, name)))
         self.product = tuple(Path(path) for path in self.product)
         self.required_cell = tuple(self.required_cell)
         if self.sequence_plan is None:
             raise ValueError("A frozen source sequence plan is required")
         self.sequence_plan = Path(self.sequence_plan)
+
+
+def _acquisition_recipe(module, swath, grid):
+    kwargs = {
+        "timeseries_output": True,
+        "timeseries_grid_resolution": grid.resolution,
+        "official_cells": [grid],
+    }
+    from sarpyx.pipelines.single_product import s1_tops
+
+    if module is s1_tops:
+        kwargs["sentinel_swath"] = swath
+    return module.steps(**kwargs)
+
+
+def _pair_recipe(args, swath, grid):
+    from sarpyx.pipelines.double_product import s1_insar
+
+    return s1_insar.steps(
+        timeseries_output=True, subswath=swath, use_esd=args.use_esd,
+        timeseries_grid_resolution=grid.resolution,
+        pixel_spacing_in_meter=grid.resolution,
+        official_cells=[grid],
+        mask_out_area_without_elevation=False,
+        aoi_wkt=args.pair_aoi_wkt,
+        map_projection=args.pair_map_projection or "AUTO:42001",
+        snaphu_coherence_floor=args.snaphu_coherence_floor,
+        unwrapped_resampling_method=args.unwrapped_resampling_method or "BILINEAR_INTERPOLATION",
+    )
+
+
+def _recipe_records(recipe):
+    return [{"name": item.name, "params": item.params} for item in recipe]
 
 
 def _code_digest():
@@ -98,7 +137,7 @@ def _publish_batch(args):
     import json
     import zarr
 
-    from sarpyx.utils.timeseries_grid import CanonicalGrid
+    from sarpyx.utils.timeseries_grid import OfficialCellGrid
     from sarpyx.utils.timeseries import normalized_fields
     from sarpyx.utils.timeseries_metadata import product_id
 
@@ -117,18 +156,19 @@ def _publish_batch(args):
     ids = [product_id(path) for path in args.product]
     if len(ids) != (2 if args.kind == "pair" else 1):
         raise ValueError("Expected one acquisition or two ordered pair products")
-    payload, expected_grid_settings = read_plan_grid(args.sequence_plan)
-    grid_height = expected_grid_settings["height"]
-    grid_width = expected_grid_settings["width"]
-    grid_resolution = float(expected_grid_settings["resolution_m"])
+    payload, expected_grids = read_plan_grid(args.sequence_plan)
+    shapes = {(record["height"], record["width"])
+              for record in expected_grids.values()}
+    if len(shapes) != 1:
+        raise ValueError(
+            "Official grid registry has variable cell dimensions; shared stores "
+            "cannot represent this without explicit shape partitioning"
+        )
+    grid_height, grid_width = next(iter(shapes))
+    grid_resolution = 10.0
     plans = payload.get("plans")
     if not isinstance(plans, list) or not plans:
         raise ValueError("Sequence plan contains no source-defined plans")
-    features_payload = json.loads(args.grid.read_text())
-    features = {
-        feature.get("properties", {}).get("name"): feature
-        for feature in features_payload.get("features", [])
-    }
     s1 = dataset / "S1"
     stores_paths = [s1 / name for name in
                  ("acquisitions.zarr", "pairs.zarr", "terrain.zarr")]
@@ -148,8 +188,8 @@ def _publish_batch(args):
     for tile in tiles:
         native = zarr.open_group(str(tile), mode="r")
         cell = str(native.attrs.get("tile", ""))
-        if cell not in features:
-            raise ValueError(f"Cell {cell} is absent from the retained grid definition")
+        if cell not in expected_grids:
+            raise ValueError(f"Cell {cell} is absent from the frozen official grid plan")
         # Native batch cuts can include cells outside the read-only source
         # membership subset. Those are not sequence plans and are simply skipped.
         if not membership_index.for_cell(cell):
@@ -161,7 +201,7 @@ def _publish_batch(args):
         candidates = [
             plan for plan in plans
             if plan.get("cell_id") == cell and plan.get("swath") == swath
-            and plan.get("grid") == expected_grid_settings
+            and plan.get("grid") == expected_grids[cell]
             and all(name in [row["product_name"] for row in plan["products"]]
                     for name in ids)
         ]
@@ -175,18 +215,12 @@ def _publish_batch(args):
         ]
         if not memberships:
             raise ValueError(f"No source membership for planned sequence {cell}/{swath}")
-        epsg = int(str(features[cell]["properties"]["epsg"]).split(":")[-1])
-        grid = CanonicalGrid.from_grid_feature(
-            features[cell], resolution=grid_resolution,
-            height=grid_height, width=grid_width,
-        )
-        if grid.epsg != epsg:
-            raise ValueError(f"Grid EPSG mismatch for {cell}")
+        grid = grid_from_plan_record(expected_grids[cell])
         bands = native["bands"]
         band_names = list(bands.array_keys())
         native_shape = tuple(bands[band_names[0]].shape)
-        grid.validate(
-            cell_id=cell, epsg=native.attrs.get("epsg"), shape=native_shape,
+        grid.validate_raster(
+            cell_id=cell, crs=native.attrs.get("epsg"), shape=native_shape,
             transform=native.attrs.get("transform"),
         )
         normalized, _, _ = normalized_fields(native, args.kind)
@@ -215,7 +249,10 @@ def _publish_batch(args):
             "source_code_sha256": _code_digest(),
             "pipeline": "s1_insar" if args.kind == "pair" else "s1_tops/s1_strip",
             "use_esd": args.use_esd if args.kind == "pair" else None,
+            "sentinel_swath": swath if args.kind == "acquisition" else None,
             "snap_version": os.environ.get("SNAP_VERSION", "not recorded"),
+            "snap_alignment_convention": SNAP_ALIGNMENT_CONVENTION,
+            "snap_grid_origin_policy": "derived from frozen official GDAL affine",
         }
         if args.kind == "pair":
             topo_attrs = normalized["unwrapped_phase_topo"][2]
@@ -224,40 +261,46 @@ def _publish_batch(args):
                 "topo": topo_attrs,
                 "defo": defo_attrs,
             }
-        from sarpyx.pipelines.double_product import s1_insar
         from sarpyx.pipelines.single_product import s1_strip, s1_tops
         if args.kind == "pair":
-            recipe = s1_insar.steps(
-                timeseries_output=True, subswath=swath, use_esd=args.use_esd,
-                timeseries_grid_resolution=grid.resolution,
-                pixel_spacing_in_meter=grid.resolution,
-                mask_out_area_without_elevation=False,
+            recipe = _pair_recipe(
+                args, swath, grid,
             )
         else:
             module = s1_tops if "_IW_" in ids[0] else s1_strip
             processing["pipeline"] = "s1_tops" if module is s1_tops else "s1_strip"
-            recipe = module.steps(
-                timeseries_output=True,
-                timeseries_grid_resolution=grid.resolution,
+            recipe = _acquisition_recipe(
+                module, swath, grid,
             )
-        processing["recipe"] = [
-            {"name": item.name, "params": item.params} for item in recipe
-        ]
+        processing["recipe"] = _recipe_records(recipe)
         prepared.append((tile, cell, swath, plan, grid, memberships, metadata,
                          original_documents, processing))
 
     dataset.mkdir(parents=True, exist_ok=True)
-    grid_copy = dataset / "grid.geojson"
-    grid_bytes = args.grid.read_bytes()
+    grid_copy = dataset / "grid-provenance.json"
+    grid_bytes = json.dumps(payload["grid_provenance"], sort_keys=True,
+                            indent=2).encode() + b"\n"
     if grid_copy.exists() and grid_copy.read_bytes() != grid_bytes:
-        raise ValueError("Dataset grid definition differs; use a separate output root")
+        raise ValueError("Dataset official grid provenance differs; use a separate output root")
+    store_grid_records = {
+        cell: {
+            key: record[key] for key in (
+                "grid_cell", "epsg", "height", "width", "transform_gdal",
+                "source_identity",
+            )
+        }
+        for cell, record in expected_grids.items()
+    }
+    store_groups = _open_or_create(
+        dataset, grid_height, grid_width, grid_resolution,
+        grid_provenance=payload["grid_provenance"],
+        grid_records=store_grid_records,
+    )
     if not grid_copy.exists():
         temporary = grid_copy.with_name(f".{grid_copy.name}.writing")
         temporary.write_bytes(grid_bytes)
         temporary.replace(grid_copy)
-    store_groups = _open_or_create(
-        dataset, grid_height, grid_width, grid_resolution,
-    )
+    _register_grid_records(store_groups, store_grid_records)
     for product_name, documents in source_docs.items():
         merge_source_metadata(dataset / "S1" / "source_metadata.parquet",
                               product_name, documents)
@@ -272,8 +315,8 @@ def _publish_batch(args):
                 run_dir=run, lock_held=True, batch=batch, stores=store_groups,
             )
             records.append(record)
-    if not records and args.kind == "acquisition":
-        raise ValueError("No processed acquisition cells match source memberships")
+    if not records:
+        raise ValueError(f"No processed {args.kind} cells match source memberships")
     missing = set(args.required_cell) - {row["cell_id"] for row in records}
     if missing:
         raise ValueError(f"Required cells absent from source-assigned outputs: {sorted(missing)}")
@@ -332,7 +375,8 @@ def _merge_flat_table(path, rows):
     temporary.replace(path)
 
 
-def _open_or_create(dataset, height, width, resolution):
+def _open_or_create(dataset, height, width, resolution, *,
+                    grid_provenance, grid_records):
     s1 = dataset / "S1"
     s1.mkdir(parents=True, exist_ok=True)
     paths = {
@@ -344,6 +388,15 @@ def _open_or_create(dataset, height, width, resolution):
     created = not any(exists.values())
     if any(exists.values()) and not all(exists.values()):
         raise ValueError("Partial shared stores found; refusing unsafe repair")
+    if created and (
+        any((dataset / name).exists() for name in (
+            "grid.geojson", "database.parquet", "pairs.parquet",
+        )) or any(s1.iterdir())
+    ):
+        raise ValueError(
+            "Existing dataset does not contain official shared stores; "
+            "use a fresh output root"
+        )
     if not created and (
         not (dataset / "database.parquet").exists()
         or not (dataset / "pairs.parquet").exists()
@@ -352,7 +405,10 @@ def _open_or_create(dataset, height, width, resolution):
     if created:
         for key in ("acquisition", "pair", "terrain"):
             role = {"acquisition": "acquisitions", "pair": "pairs"}.get(key, key)
-            create_shared_store(paths[key], role, height, width, resolution=resolution)
+            create_shared_store(
+                paths[key], role, height, width, resolution=resolution,
+                grid_provenance=grid_provenance, grid_records=grid_records,
+            )
     for name, schema in (
         ("source_metadata.parquet", SOURCE_METADATA_SCHEMA),
         ("acquisition_metadata.parquet", METADATA_SCHEMA),
@@ -367,10 +423,28 @@ def _open_or_create(dataset, height, width, resolution):
             temporary.replace(path)
         elif not path.exists():
             raise ValueError(f"Existing dataset is missing required metadata table: {path}")
-    groups = {
-        key: zarr.open_group(str(path), mode="a", use_consolidated=False)
-        for key, path in paths.items()
-    }
+    groups = {}
+    existing_grid_records = {}
+    for key, path in paths.items():
+        group = zarr.open_group(str(path), mode="r" if not created else "a",
+                                use_consolidated=False)
+        if not created:
+            if group.attrs.get("grid_authority") != "Major-TOM/Spatial-Reference-Grid":
+                raise ValueError("Existing shared store uses an unsupported legacy grid")
+            if group.attrs.get("grid_provenance") != grid_provenance:
+                raise ValueError("Existing shared store pins a different official grid artifact")
+            for cell, record in group.attrs.get("grid_records", {}).items():
+                previous = existing_grid_records.setdefault(cell, record)
+                if previous != record:
+                    raise ValueError(f"Existing stores conflict on official cell {cell}")
+                if cell in grid_records and grid_records[cell] != record:
+                    raise ValueError(f"Existing store official grid identity differs for {cell}")
+        groups[key] = group
+    if ("step_count" not in groups["acquisition"]
+            or "edge_count" not in groups["pair"]
+            or "step_count" not in groups["pair"]
+            or groups["pair"]["reference_step"].ndim != 2):
+        raise ValueError("Existing stores lack per-sequence lengths; use a fresh output root")
     for group in groups.values():
         expected = (int(height), int(width), float(resolution))
         actual = (int(group.attrs.get("height", -1)),
@@ -380,11 +454,27 @@ def _open_or_create(dataset, height, width, resolution):
             raise ValueError(
                 f"Existing store grid settings {actual} differ from requested {expected}"
             )
-        if (group.attrs.get("lattice_origin_x_m") != 0.0
-                or group.attrs.get("lattice_origin_y_m") != 0.0
-                or group.attrs.get("affine_convention") != "GDAL pixel-edge, north-up"):
-            raise ValueError("Existing store uses incompatible grid lattice settings")
+    if not created:
+        groups = {
+            key: zarr.open_group(str(path), mode="a", use_consolidated=False)
+            for key, path in paths.items()
+        }
     return groups
+
+
+def _register_grid_records(groups, grid_records):
+    merged = {}
+    for group in groups.values():
+        for cell, record in group.attrs.get("grid_records", {}).items():
+            previous = merged.setdefault(cell, record)
+            if previous != record:
+                raise ValueError(f"Existing stores conflict on official cell {cell}")
+    for cell, record in grid_records.items():
+        if cell in merged and merged[cell] != record:
+            raise ValueError(f"Existing store official grid identity differs for {cell}")
+        merged[cell] = record
+    for group in groups.values():
+        group.attrs["grid_records"] = merged
 
 
 def _table_rows(metadata, *, role, observation_id, sequence_index,
@@ -409,23 +499,26 @@ def publish_shared_tile(source, dataset, *, plan, kind, product_ids, grid,
                         stores=None):
     """Write one validated native tile into the shared arrays.
 
-    The caller must pass a source-resolved 12-product plan and canonical grid.
+    The caller supplies resolved ordered products/pair endpoints and canonical grid.
     No data is published when the plan, tile geometry, or pair unwrap outputs
     fail validation.
     """
     source, dataset = Path(source), Path(dataset)
-    if not isinstance(grid, CanonicalGrid):
-        raise TypeError("grid must be a CanonicalGrid")
+    if not isinstance(grid, OfficialCellGrid):
+        raise TypeError("grid must be an OfficialCellGrid")
     if kind not in {"acquisition", "pair"}:
         raise ValueError("kind must be acquisition or pair")
     ids = [product_id(value) for value in product_ids]
     if len(ids) != (1 if kind == "acquisition" else 2):
         raise ValueError("Expected one acquisition product or two ordered pair products")
-    if (plan.get("cell_id") != grid.cell_id or len(plan.get("products", [])) != 12):
-        raise ValueError("A valid frozen 12-step source plan is required")
+    if plan.get("cell_id") != grid.grid_cell or not plan.get("products"):
+        raise ValueError("A nonempty ordered sequence for this cell is required")
+    if plan.get("grid") != grid.to_plan_record():
+        raise ValueError("Frozen plan cell grid differs from the publication grid")
     products = [row["product_name"] for row in plan["products"]]
-    if len(set(products)) != 12:
+    if len(set(products)) != len(products):
         raise ValueError("Sequence plan products must be unique")
+    edges = planned_edges(plan)
     if kind == "acquisition":
         if ids[0] not in products:
             raise ValueError(f"Product is not assigned to this sequence: {ids[0]}")
@@ -436,11 +529,11 @@ def publish_shared_tile(source, dataset, *, plan, kind, product_ids, grid,
         if ids[0] not in products or ids[1] not in products:
             raise ValueError("Pair endpoints must belong to the same frozen sequence")
         reference, secondary = products.index(ids[0]), products.index(ids[1])
-        edge_row = next((row for row in pair_graph()
+        edge_row = next((row for row in edges
                          if (row["reference_step"], row["secondary_step"])
                          == (reference, secondary)), None)
         if edge_row is None:
-            raise ValueError("Pair endpoints are not an edge in the fixed 21-edge graph")
+            raise ValueError("Pair endpoints are not an edge in this sequence")
         step, edge = None, edge_row["edge_index"]
         observation_id = f"{ids[0]}__{ids[1]}"
 
@@ -450,7 +543,7 @@ def publish_shared_tile(source, dataset, *, plan, kind, product_ids, grid,
     band_group = native["bands"]
     band_names = list(band_group.array_keys())
     shape = tuple(band_group[band_names[0]].shape)
-    grid.validate(cell_id=cell, epsg=attrs.get("epsg"), shape=shape,
+    grid.validate_raster(cell_id=cell, crs=attrs.get("epsg"), shape=shape,
                   transform=attrs.get("transform"))
     fields, elevation, _ = normalized_fields(native, kind)
     if kind == "pair" and not {
@@ -466,11 +559,7 @@ def publish_shared_tile(source, dataset, *, plan, kind, product_ids, grid,
     if not set(pols) <= set(fixed_pol):
         raise ValueError(f"Unsupported polarization labels: {pols}")
     processing = dict(processing or {})
-    processing["grid"] = {
-        "height": grid.height, "width": grid.width,
-        "resolution_m": grid.resolution, "epsg": grid.epsg,
-        "transform_gdal": list(grid.transform),
-    }
+    processing["grid"] = grid.to_plan_record()
     processing_fingerprint = fingerprint(processing)
     asset_arrays = {name: value[0] for name, value in fields.items()
                     if name != "pol"}
@@ -488,8 +577,23 @@ def publish_shared_tile(source, dataset, *, plan, kind, product_ids, grid,
         dataset.mkdir(parents=True, exist_ok=True)
         if not lock_held and (dataset / "checksums.sha256").exists():
             verify_checksums(dataset)
-        stores = stores or _open_or_create(
-            dataset, grid.height, grid.width, grid.resolution)
+        if stores is None:
+            cell_record = {
+                key: value for key, value in grid.to_plan_record().items()
+                if key in {"grid_cell", "epsg", "height", "width",
+                           "transform_gdal", "source_identity"}
+            }
+            stores = _open_or_create(
+                dataset, grid.height, grid.width, grid.resolution,
+                grid_provenance={
+                    "dataset": "Major-TOM/Spatial-Reference-Grid",
+                    "revision": GRID_REVISION,
+                    "artifact": "global/MT_grid_10km_global_pixel_10m.parquet",
+                    "sha256": "38469aad684afd5fe94a2611625d7882545f670f7541b0f9130aa02afbeacb02",
+                },
+                grid_records={cell: cell_record},
+            )
+            _register_grid_records(stores, {cell: cell_record})
         sequence_index = allocate_sequence(
             stores["acquisition"], stores["pair"], plan, epsg=grid.epsg,
             transform=grid.affine, tracks=plan.get("tracks"),
@@ -602,6 +706,13 @@ def publish_shared_tile(source, dataset, *, plan, kind, product_ids, grid,
             "master_product_name": ids[0] if kind == "pair" else None,
             "slave_product_name": ids[1] if kind == "pair" else None,
             "height": shape[0], "width": shape[1],
+            "grid_source_identity": grid.source_identity,
+            "grid_transform_gdal": json.dumps(
+                grid.transform, separators=(",", ":")
+            ),
+            "grid_revision": GRID_REVISION,
+            "grid_epsg": grid.epsg, "grid_height": grid.height,
+            "grid_width": grid.width,
         }
         table_rows = _table_rows(
             metadata, role=kind, observation_id=observation_id,

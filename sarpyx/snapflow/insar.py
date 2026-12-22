@@ -180,6 +180,8 @@ def run_insar_step(ctx: InSARContext, step: PipelineStep):
         return _require(result, gpt, "TOPSAR coregistration")
     source_ref = params.pop("source_ref")
     gpt = _gpt(ctx, _source(ctx, source_ref), outdir)
+    if step.name == "Calibration":
+        return _require(gpt.calibration(**_clean_params(params)), gpt, "Calibration")
     if step.name == "TopsarSplit":
         return _require(gpt.topsar_split(**_clean_params(params)), gpt, "TOPSAR-Split")
     if step.name == "ApplyOrbitFile":
