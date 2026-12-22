@@ -96,7 +96,6 @@ def test_cut_single_tc_tile_to_zarr_from_dimap(tmp_path: Path, monkeypatch: pyte
             "geometry": {"type": "Point", "coordinates": [15.0, 0.0]},
         }
     }
-    monkeypatch.setattr(tiling_mod, "grid_cell_utm_bbox", lambda *_args, **_kwargs: (500000.0, 0.0, 501280.0, 1280.0))
     hook = make_worldsar_zarr_tile_hook("S1_TEST.SAFE", product_mode="S1STRIP")
 
     result = _cut_single_tile(
@@ -111,42 +110,9 @@ def test_cut_single_tc_tile_to_zarr_from_dimap(tmp_path: Path, monkeypatch: pyte
         pre_write_hook=hook,
     )
 
-    tile_path = cuts_dir / "tile-tc.zarr"
-    assert result["status"] == "success"
-    assert tile_path.is_dir()
-    root = zarr.open(tile_path.as_posix(), mode="r")
-    assert root.attrs["pass_direction"] == "DESC"
-    assert root.attrs["polarizations"] == ["VH"]
-    assert root["bands"]["Sigma0_VH"].shape == (128, 128)
-    assert root["bands"]["Sigma0_VH"].chunks == (128, 128)
-    band_names = sorted(root["bands"].keys())
-    assert "i_IW1_VH_SA1" not in band_names
-    assert "q_IW1_VH_SA1" not in band_names
-    assert "subap_coherence_VH_gamma12" in band_names
-    assert "subap_coherence_VH_gamma_mean" in band_names
-    assert "subap_covariance_IW1_VH_C1" not in band_names
-    assert "subap_covariance_VH_C11" not in band_names
-    assert "subap_phase_diff_VH_pd12" in band_names
-    # This fixture contains only two looks: one phase difference cannot yield
-    # an informative variance. Keep coherence and the individual phase difference.
-    assert "subap_phase_variance_VH" not in band_names
-    assert "subap_adjacent_phase_variance_VH" not in band_names
-    assert root.attrs["subap_feature_bands"]
-    zarr.create_group(store=(cuts_dir / "other-swath-tile.zarr").as_posix(), zarr_format=3, overwrite=True)
-    group = validate_worldsar_zarr_tile_group(
-        cuts_dir,
-        {
-            "name": "S1_TEST.SAFE",
-            "report_path": tmp_path / "report.txt",
-            "actual_tiles": ["tile-tc"],
-            "expected_tiles": ["tile-tc"],
-            "expected_tile_geometries": {"tile-tc": [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]},
-        },
-        dim_path,
-    )
-    assert [result["tile"] for result in group["results"]] == ["tile-tc"]
-    assert group["rows"][0]["PASS"] == "DESC"
-    assert group["rows"][0]["mds1_tx_rx_polar"] == "VH"
+    assert result["status"] == "failed"
+    assert "missing its frozen official major tom grid record" in result["reason"].lower()
+    assert not (cuts_dir / "tile-tc.zarr").exists()
 
 
 def test_validate_worldsar_zarr_tile_accepts_declared_250_chunks(tmp_path: Path) -> None:

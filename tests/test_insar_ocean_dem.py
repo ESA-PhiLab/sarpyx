@@ -71,7 +71,11 @@ class InSAROceanDEMTests(unittest.TestCase):
             master, slave = root / "master.SAFE", root / "slave.SAFE"
             master.mkdir()
             slave.mkdir()
-            with patch("sarpyx.snapflow.insar.GPT", FakeGPT):
+            with patch("sarpyx.snapflow.insar.GPT", FakeGPT), \
+                 patch("sarpyx.snapflow.snaphu.snaphu_executable", return_value="/fake/snaphu"), \
+                 patch("sarpyx.snapflow.snaphu.unwrap", side_effect=lambda gpt, source, mode, workdir, **kw: {mode: Path(workdir) / f"{mode}.hdr"}), \
+                 patch("sarpyx.snapflow.snaphu.merge_unwrapped", side_effect=lambda gpt, source, phases, workdir: gpt.outdir / "unwrapped.dim"), \
+                 patch("sarpyx.snapflow.snaphu.terrain_correct_unwrapped", side_effect=lambda gpt, source, params, create_gpt, **kw: gpt.terrain_correction(**params)):
                 result = run_insar_pipeline(
                     master, slave, root / "out",
                     recipe=s1_insar.steps(mask_out_area_without_elevation=False,

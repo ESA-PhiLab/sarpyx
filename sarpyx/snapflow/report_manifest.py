@@ -153,21 +153,20 @@ def _parse_cut_report_text(report_path) -> dict[str, Any]:
     return parsed
 
 
-def _default_grid_path() -> Path | None:
-    candidates = []
-    if config.GRID_PATH:
-        candidates.append(Path(config.GRID_PATH).expanduser())
-    candidates.extend([config.PROJECT_ROOT / "grid" / "grid_10km.geojson", config.PROJECT_ROOT.parent / "grid" / "grid_10km.geojson"])
-    return next((path for path in candidates if path.exists()), None)
-
-
 def _recover_grid_geometries(tiling_result: dict[str, Any]) -> None:
     if tiling_result.get("candidate_tile_geometries") or not tiling_result.get("source_wkt"):
         return
-    grid_path = Path(tiling_result["grid_path"]).expanduser() if tiling_result.get("grid_path") else _default_grid_path()
-    if not grid_path or not grid_path.exists():
+    official_cells = tiling_result.get("official_cells")
+    if official_cells is None:
+        legacy_value = tiling_result.get("grid_path")
+        # Older manifests may retain a path string, but report recovery must not
+        # reopen the global registry during/after processing.
+        official_cells = legacy_value if isinstance(legacy_value, dict) else None
+    if not official_cells:
         return
-    rectangles = select_intersecting_grid_rectangles(tiling_result["source_wkt"], grid_path)
+    rectangles = select_intersecting_grid_rectangles(
+        tiling_result["source_wkt"], official_cells,
+    )
     candidate_geometries = normalize_expected_tile_geometries(rectangles)
     skipped = set(tiling_result.get("skipped_tiles") or [])
     partial = set(tiling_result.get("partial_tiles") or [])
@@ -176,7 +175,7 @@ def _recover_grid_geometries(tiling_result: dict[str, Any]) -> None:
         for tile, coords in candidate_geometries.items()
         if tile not in skipped and tile not in partial
     }
-    tiling_result.setdefault("grid_path", str(grid_path))
+    tiling_result.setdefault("official_cells", official_cells)
     tiling_result["candidate_tile_geometries"] = candidate_geometries
     tiling_result.setdefault("candidate_tiles", sorted(candidate_geometries))
     tiling_result["expected_tile_geometries"] = expected

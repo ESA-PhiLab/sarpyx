@@ -150,7 +150,7 @@ def test_sentinel_tops_preprocessing_uses_output_local_tmp_and_removes_after_til
         output_dir,
         create_operator=fake_create_operator,
         product_wkt="POLYGON EMPTY",
-        grid_path=tmp_path / "grid.geojson",
+        official_cells={"cell-a": {"fixture": True}},
         cuts_outdir=output_dir / "tiles",
         sentinel_swath="IW3",
         keep_intermediate=False,

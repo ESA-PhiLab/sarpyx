@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
+import sqlite3
 import json
 import os
 import subprocess
@@ -35,7 +37,7 @@ from sarpyx.utils.timeseries_integrity import (
     dataset_lock, verify_checksums, write_checksums,
 )
 from sarpyx.utils.timeseries_publication import PublicationOptions, publish
-from sarpyx.utils.timeseries_grid import CanonicalGrid
+from sarpyx.utils.timeseries_grid import OfficialCellGrid
 from sarpyx.utils.timeseries_shared import (
     allocate_sequence, allocate_terrain, create_shared_store, publish_slot,
     publish_terrain,
@@ -100,6 +102,119 @@ def native(path, pair=False, offset=0):
     return root
 
 
+def fixture_grid(cell="123U_456R", x0=500000.0, y0=4600000.0,
+                 width=4, height=3):
+    from shapely.geometry import box
+
+    return OfficialCellGrid.from_record({
+        "grid_cell": cell, "utm_crs": "EPSG:32633",
+        "utm_footprint": box(x0, y0 - height * 10, x0 + width * 10, y0),
+        "geotransform": [x0, 10, 0, y0, 0, -10],
+    })
+
+
+GRID_PROVENANCE = {
+    "dataset": "Major-TOM/Spatial-Reference-Grid",
+    "revision": "52668d1b9a6f8eeae3dc14fba13bd825de45ca6c",
+    "artifact": "global/MT_grid_10km_global_pixel_10m.parquet",
+    "sha256": "38469aad684afd5fe94a2611625d7882545f670f7541b0f9130aa02afbeacb02",
+    "license": "CC-BY-SA-4.0",
+    "registry_uri": "file:///fixture/major-tom/registry.sqlite",
+    "registry_sha256": "a" * 64,
+    "registry_bytes": 123,
+    "registry_manifest_uri": "file:///fixture/major-tom/manifest.json",
+}
+
+
+def offline_snap_probe():
+    """Synthetic unit measurement; never used as production evidence."""
+    measurements = [
+        {"requested_origin": [origin, origin],
+         "transform_gdal": [500000 + origin - 5, 10, 0, 4600000 - origin + 5, 0, -10],
+         "envi_transform_gdal": [500000 + origin - 5, 10, 0, 4600000 - origin + 5, 0, -10]}
+        for origin in (0, 5)
+    ]
+    return {
+        "convention": "pixel-center", "snap_version": "offline-test-fixture",
+        "commands": ["synthetic unit test only"],
+        "measured_transforms": measurements,
+    }
+
+
+def store_grid_records(*grids):
+    return {
+        grid.grid_cell: {
+            key: value for key, value in grid.to_plan_record().items()
+            if key in {"grid_cell", "epsg", "height", "width",
+                       "transform_gdal", "source_identity"}
+        }
+        for grid in grids
+    }
+
+
+def write_fixture_registry(path, *grids):
+    from shapely import wkb
+
+    connection = sqlite3.connect(path)
+    connection.executescript("""
+        CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE cells(
+          grid_cell TEXT PRIMARY KEY, epsg INTEGER NOT NULL,
+          width INTEGER NOT NULL, height INTEGER NOT NULL,
+          transform TEXT NOT NULL, projected_wkb BLOB NOT NULL,
+          geographic_wkb BLOB, identity TEXT NOT NULL
+        );
+    """)
+    connection.executemany("INSERT INTO metadata VALUES(?,?)", [
+        ("registry_schema_version", "2"),
+        ("dataset", GRID_PROVENANCE["dataset"]),
+        ("revision", GRID_PROVENANCE["revision"]),
+        ("artifact", GRID_PROVENANCE["artifact"]),
+        ("sha256", GRID_PROVENANCE["sha256"]),
+        ("license", "CC-BY-SA-4.0"),
+        ("converter_identity", "prepare-major-tom-grid-v2"),
+        ("record_identity_algorithm", "official-cell-normalized-wkb-sha256-v1"),
+        ("record_count", str(len(grids))),
+        ("shape_distribution", json.dumps({
+            f"{grids[0].height}x{grids[0].width}": len(grids),
+        }, sort_keys=True, separators=(",", ":"))),
+        ("lattice_phase_distribution", json.dumps({
+            "0.000000000,0.000000000": len(grids),
+        }, sort_keys=True, separators=(",", ":"))),
+    ])
+    for grid in grids:
+        connection.execute("INSERT INTO cells VALUES(?,?,?,?,?,?,?,?)", (
+            grid.grid_cell, grid.epsg, grid.width, grid.height,
+            json.dumps(grid.transform), wkb.dumps(grid.projected_footprint),
+            None, grid.source_identity,
+        ))
+    connection.commit()
+    connection.close()
+    registry_bytes = path.stat().st_size
+    registry_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
+    manifest_path = path.parent / "manifest.json"
+    attribution_path = path.parent / "ATTRIBUTION.txt"
+    attribution_path.write_text("Fixture: Major TOM CC-BY-SA-4.0\n", encoding="utf-8")
+    manifest_path.write_text(json.dumps({
+        "registry_schema_version": 2,
+        "converter_identity": "prepare-major-tom-grid-v2",
+        "source_dataset": GRID_PROVENANCE["dataset"],
+        "source_revision": GRID_PROVENANCE["revision"],
+        "source_artifact": GRID_PROVENANCE["artifact"],
+        "registry_sha256": registry_sha256,
+        "registry_bytes": registry_bytes,
+        "source_sha256": GRID_PROVENANCE["sha256"],
+        "license": "CC-BY-SA-4.0",
+    }, sort_keys=True), encoding="utf-8")
+    (path.parent / "checksums.sha256").write_text(
+        "\n".join(
+            f"{hashlib.sha256(item.read_bytes()).hexdigest()}  {item.name}"
+            for item in (path, manifest_path, attribution_path)
+        ) + "\n",
+        encoding="ascii",
+    )
+
+
 def snap_topo_names(swath="IW1", dates="19Jan2025_12Feb2025"):
     """Declared band layout observed in the five failed HPC TOPO products."""
     return {
@@ -129,7 +244,7 @@ class TimeseriesTests(unittest.TestCase):
                                    "acquisitions", 3, 4)
         self.assertEqual(root.attrs["height"], 3)
         self.assertEqual(root.attrs["resolution_m"], 10.0)
-        self.assertEqual(root["gslc"].shape, (0, 12, 4, 3, 4))
+        self.assertEqual(root["gslc"].shape, (0, 0, 4, 3, 4))
         self.assertEqual(root["gslc"].metadata.dimension_names,
                          ("sequence", "step", "pol", "y", "x"))
         self.assertEqual(tuple(root["gslc"].metadata.chunks), (1, 1, 1, 3, 4))
@@ -138,15 +253,13 @@ class TimeseriesTests(unittest.TestCase):
         np.testing.assert_array_equal(root["y"][:], [-5., -15., -25.])
 
         pairs = create_shared_store(self.root / "shared-pairs.zarr", "pairs", 3, 4)
-        self.assertEqual(pairs["interferogram"].shape, (0, 21, 4, 3, 4))
-        self.assertEqual(int(pairs["reference_step"][0]), 0)
-        self.assertEqual(int(pairs["secondary_step"][0]), 1)
-        self.assertEqual(pairs["reference_step"].shape, (21,))
-        self.assertEqual(pairs["secondary_step"].shape, (21,))
+        self.assertEqual(pairs["interferogram"].shape, (0, 0, 4, 3, 4))
+        self.assertEqual(pairs["reference_step"].shape, (0, 0))
+        self.assertEqual(pairs["secondary_step"].shape, (0, 0))
         self.assertIn("gslc", list(consolidate_store(
             self.root / "shared-acquisitions.zarr").array_keys()))
         production_shape = create_shared_store(
-            self.root / "production-shape.zarr", "acquisitions", 1000, 1000)
+            self.root / "official-shape.zarr", "acquisitions", 1068, 1068)
         self.assertEqual(production_shape["gslc"].metadata.shards,
                          (1, 4, 1, 1024, 1024))
         self.assertEqual(production_shape["gslc"].metadata.codecs[0].codecs[-1].level, 3)
@@ -167,7 +280,7 @@ class TimeseriesTests(unittest.TestCase):
         ]
         plan = plan_sequence(products, series_id="631", modality_id="S1_631",
                              cell_id="123U_456R", swath="IW1",
-                             grid={"height": 3, "width": 4, "resolution_m": 10.0})
+                             grid=fixture_grid().to_plan_record())
         transform = (10., 0., 500000., 0., -10., 4600000.)
         row = allocate_sequence(acq, pair, plan, epsg=32633, transform=transform)
         self.assertEqual(row, 0)
@@ -214,7 +327,7 @@ class TimeseriesTests(unittest.TestCase):
         plan = plan_sequence(
             products, series_id="631", modality_id="S1_631",
             cell_id="123U_456R", swath="IW1",
-            grid={"height": 3, "width": 4, "resolution_m": 10.0})
+            grid=fixture_grid().to_plan_record())
         row = allocate_sequence(
             acq, pairs, plan, epsg=32633,
             transform=(10., 0., 500000., 0., -10., 4600000.))
@@ -237,13 +350,18 @@ class TimeseriesTests(unittest.TestCase):
         from sarpyx.utils.timeseries_publication import _open_or_create
 
         dataset = self.root / "grid-settings"
-        _open_or_create(dataset, 3, 4, 10.0)
+        grid = fixture_grid()
+        kwargs = {
+            "grid_provenance": GRID_PROVENANCE,
+            "grid_records": store_grid_records(grid),
+        }
+        _open_or_create(dataset, 3, 4, 10.0, **kwargs)
         update_dataset_index(dataset, "acquisition", [])
         update_dataset_index(dataset, "pair", [])
         with self.assertRaisesRegex(ValueError, "grid settings"):
-            _open_or_create(dataset, 3, 4, 20.0)
+            _open_or_create(dataset, 3, 4, 20.0, **kwargs)
         with self.assertRaisesRegex(ValueError, "grid settings"):
-            _open_or_create(dataset, 4, 4, 10.0)
+            _open_or_create(dataset, 4, 4, 10.0, **kwargs)
 
     def test_shared_terrain_rows_are_keyed_and_keep_first_values(self):
         terrain = create_shared_store(self.root / "terrain-rows.zarr", "terrain", 3, 4)
@@ -275,8 +393,15 @@ class TimeseriesTests(unittest.TestCase):
         root = self.root / "reader-v4"
         s1 = root / "S1"
         s1.mkdir(parents=True)
-        acq = create_shared_store(s1 / "acquisitions.zarr", "acquisitions", 3, 4)
-        pair = create_shared_store(s1 / "pairs.zarr", "pairs", 3, 4)
+        grid = fixture_grid()
+        common_store = {
+            "grid_provenance": GRID_PROVENANCE,
+            "grid_records": store_grid_records(grid),
+        }
+        acq = create_shared_store(s1 / "acquisitions.zarr", "acquisitions", 3, 4,
+                                  **common_store)
+        pair = create_shared_store(s1 / "pairs.zarr", "pairs", 3, 4,
+                                   **common_store)
         products = [
             {"product_name": f"S1A_IW_SLC__1SDV_202001{i:02d}T000000_202001{i:02d}T000025_{i:06d}",
              "time": f"2020-01-{i:02d}T00:00:00Z"}
@@ -284,7 +409,7 @@ class TimeseriesTests(unittest.TestCase):
         ]
         plan = plan_sequence(products, series_id="631", modality_id="S1_631",
                              cell_id="123U_456R", swath="IW1",
-                             grid={"height": 3, "width": 4, "resolution_m": 10.0})
+                              grid=grid.to_plan_record())
         allocate_sequence(acq, pair, plan, epsg=32633,
                            transform=(10., 0., 500000., 0., -10., 4600000.))
         value = np.ones((3, 4), dtype=np.complex64)
@@ -306,7 +431,12 @@ class TimeseriesTests(unittest.TestCase):
         record = {"uri": "S1/acquisitions.zarr", "kind": "acquisition",
                   "sequence_index": 0, "step_index": 2, "cell_id": "123U_456R",
                   "swath": "IW1", "series_id": "631", "modality_id": "S1_631",
-                  "observation_id": products[2]["product_name"]}
+                  "observation_id": products[2]["product_name"],
+                  "grid_source_identity": grid.source_identity,
+                  "grid_transform_gdal": json.dumps(grid.transform),
+                  "grid_revision": GRID_PROVENANCE["revision"],
+                  "grid_epsg": grid.epsg, "grid_height": grid.height,
+                  "grid_width": grid.width}
         loaded = load_observation(root, record)
         self.assertEqual(loaded["sequence_index"], 0)
         self.assertEqual(loaded["step_index"], 2)
@@ -329,11 +459,8 @@ class TimeseriesTests(unittest.TestCase):
         ]
         plan = plan_sequence(products, series_id="631", modality_id="S1_631",
                              cell_id="123U_456R", swath="IW1",
-                             grid={"height": 3, "width": 4, "resolution_m": 10.0})
-        grid = CanonicalGrid.from_anchor(
-            "123U_456R", 32633, 500000., 4599970.,
-            resolution=10, height=3, width=4,
-        )
+                             grid=fixture_grid().to_plan_record())
+        grid = fixture_grid()
         membership = {
             "series_id": "631", "modality_id": "S1_631", "modality": "S1",
             "acquisition_mode": "IW", "membership_source": "database.parquet",
@@ -384,39 +511,32 @@ class TimeseriesTests(unittest.TestCase):
             {"product_name": name,
              "time": datetime(2020, 1, index, tzinfo=timezone.utc)}
             for index, name in enumerate(products, 1)]
-        grid_settings = {"height": 3, "width": 4, "resolution_m": 10,
-                         "lattice_origin_x_m": 0.0, "lattice_origin_y_m": 0.0,
-                         "affine_convention": "GDAL pixel-edge, north-up"}
+        grids = {
+            cell: fixture_grid(cell, x0=500000. + 100 * offset)
+            for offset, cell in enumerate(cells)
+        }
         plans = [
             plan_sequence(plan_products, series_id="631", modality_id="S1_631",
-                          cell_id=cell, swath=swath, grid=grid_settings)
+                          cell_id=cell, swath=swath,
+                          grid=grids[cell].to_plan_record())
             for cell in cells for swath in swaths]
         plan_path = self.root / "sequence-plan.json"
         plan_path.write_text(json.dumps({
-            "grid": grid_settings, "plans": plans,
+            "schema_version": 3, "grid_provenance": GRID_PROVENANCE,
+            "grids": {cell: grid.to_plan_record() for cell, grid in grids.items()},
+            "plans": plans,
         }, default=lambda value: value.isoformat()))
-        from pyproj import Transformer
-        transformer = Transformer.from_crs(32633, 4326, always_xy=True)
-        grid_features = []
         for offset, cell in enumerate(cells):
             x0 = 500000. + 100 * offset
-            lon, lat = transformer.transform(x0, 4599970.)
-            grid_features.append({
-                "type": "Feature",
-                "properties": {"name": cell, "epsg": "EPSG:32633"},
-                "geometry": {"type": "Point", "coordinates": [lon, lat]},
-            })
             for swath in swaths:
                 tile = tiles / swath / f"{cell}.zarr"
                 group = native(tile)
                 group.attrs["tile"] = cell
                 group.attrs["transform"] = [10., 0., x0, 0., -10., 4600000.]
-        grid = self.root / "grid.json"
-        grid.write_text(json.dumps({"type": "FeatureCollection", "features": grid_features}))
         document = [("manifest.safe", ET.fromstring("<product><mission>S1A</mission></product>"))]
         options = PublicationOptions(
             tiles=tiles, run_dir=run, dataset=self.root / "cli-v4-dataset",
-            database=self.database, pairs=self.pairs, grid=grid,
+            database=self.database, pairs=self.pairs,
             kind="acquisition", product=(Path(products[0] + ".SAFE"),),
             run_id="run-v4", sequence_plan=plan_path,
         )
@@ -463,26 +583,18 @@ class TimeseriesTests(unittest.TestCase):
             np.testing.assert_array_equal(power, np.full((3, 4), 5.0))
         verify_checksums(self.root / "cli-v4-dataset")
 
-    def test_canonical_grid_snapping_and_validation(self):
-        grid = CanonicalGrid.from_anchor(
-            "123U_456R", 32633, 500003.0, 4599997.0,
-            resolution=10, height=1000, width=1000,
-        )
-        self.assertEqual(grid.transform, (500000., 10., 0., 4609990., 0., -10.))
-        self.assertEqual(grid.bounds, (500000., 4599990., 510000., 4609990.))
-        self.assertEqual(grid.affine, (10., 0., 500000., 0., -10., 4609990.))
-        self.assertTrue(grid.validate(
-            cell_id="123U_456R", epsg=32633, shape=(1000, 1000),
+    def test_official_grid_preserves_origin_and_validates_complete_affine(self):
+        grid = fixture_grid(x0=500003.0, y0=4600007.0)
+        self.assertEqual(grid.transform, (500003., 10., 0., 4600007., 0., -10.))
+        self.assertEqual(grid.bounds, (500003., 4599977., 500043., 4600007.))
+        self.assertEqual(grid.affine, (10., 0., 500003., 0., -10., 4600007.))
+        self.assertTrue(grid.validate_raster(
+            cell_id="123U_456R", crs=32633, shape=(3, 4),
             transform=grid.affine,
         ))
         with self.assertRaisesRegex(ValueError, "transform"):
-            grid.validate(cell_id="123U_456R", epsg=32633, shape=(1000, 1000),
-                          transform=(10., 0., 500001., 0., -10., 4609990.))
-        # A floating-point value infinitesimally above a boundary is roundoff,
-        # not a new lattice cell.
-        boundary = CanonicalGrid.from_anchor(
-            "c", 32633, 500000.0 + 1e-10, 0.0, height=2, width=2)
-        self.assertEqual(boundary.transform[0], 500000.)
+            grid.validate_raster(cell_id="123U_456R", crs=32633, shape=(3, 4),
+                                 transform=(10., 0., 500004., 0., -10., 4600007.))
 
     def test_fixed_sequence_plan_and_unique_pair_graph(self):
         products = [
@@ -492,11 +604,11 @@ class TimeseriesTests(unittest.TestCase):
         ]
         plan = plan_sequence(
             products, series_id="631", modality_id="S1_631",
-            cell_id="123U_456R", swath="IW1", grid={"height": 3, "width": 4, "resolution_m": 10.0},
+            cell_id="123U_456R", swath="IW1", grid=fixture_grid().to_plan_record(),
         )
         self.assertEqual(len(plan["products"]), 12)
         self.assertEqual([row["step_index"] for row in plan["products"]], list(range(12)))
-        graph = pair_graph()
+        graph = pair_graph(12)
         self.assertEqual(len(graph), 21)
         self.assertEqual(
             [(row["reference_step"], row["secondary_step"]) for row in graph],
@@ -506,7 +618,7 @@ class TimeseriesTests(unittest.TestCase):
         self.assertEqual(shared.count((0, 1)), 1)
         self.assertEqual(plan["products"], plan_sequence(
             products, series_id="631", modality_id="S1_631",
-            cell_id="123U_456R", swath="IW1", grid={"height": 3, "width": 4, "resolution_m": 10.0},
+            cell_id="123U_456R", swath="IW1", grid=fixture_grid().to_plan_record(),
         )["products"])
 
     def test_source_sequence_planning_reads_full_memberships_and_sorts_deterministically(self):
@@ -521,7 +633,7 @@ class TimeseriesTests(unittest.TestCase):
         } for i in reversed(range(1, 13))]
         pq.write_table(pa.Table.from_pylist(rows), source)
         plans = plan_source_sequences(source, modality_id="S1_631",
-                                      grid={"height": 3, "width": 4, "resolution_m": 10.0}, swaths=["IW2"])
+                                       grid={"123U_456R": fixture_grid().to_plan_record()}, swaths=["IW2"])
         self.assertEqual(len(plans), 1)
         self.assertEqual(plans[0]["swath"], "IW2")
         self.assertEqual(
@@ -531,19 +643,21 @@ class TimeseriesTests(unittest.TestCase):
         )
         task_plans = plan_products_from_source(
             source, [row["product_name"] for row in rows],
-            grid={"height": 3, "width": 4, "resolution_m": 10.0}, swaths=["IW2"],
+            grid={"123U_456R": fixture_grid().to_plan_record()}, swaths=["IW2"],
         )
         self.assertEqual(task_plans, plans)
         from sarpyx.cli.timeseries import run_planning
         output = self.root / "plans.json"
+        registry = self.root / "registry.sqlite"
+        write_fixture_registry(registry, fixture_grid())
         result = run_planning(SimpleNamespace(
             database=source, modality_id="S1_631",
-            grid_height=3, grid_width=4, grid_resolution=10.0,
+            grid_registry=registry,
             swath=["IW2"], output=output,
         ))
         self.assertEqual(result, 0)
         planned = json.loads(output.read_text())
-        self.assertNotIn("schema", planned)
+        self.assertEqual(planned["schema_version"], 3)
         self.assertEqual(len(planned["plans"][0]["products"]), 12)
 
     def test_source_metadata_is_deduplicated_and_conflicts_fail(self):
@@ -562,9 +676,9 @@ class TimeseriesTests(unittest.TestCase):
     def test_sequence_plan_rejects_bad_count_and_duplicate_products(self):
         products = [{"product_name": f"product-{i}", "time": i} for i in range(12)]
         args = dict(series_id="631", modality_id="S1_631",
-                    cell_id="123U_456R", swath="IW1", grid={"height": 3, "width": 4, "resolution_m": 10.0})
-        with self.assertRaisesRegex(ValueError, "exactly 12"):
-            plan_sequence(products[:11], **args)
+                    cell_id="123U_456R", swath="IW1", grid=fixture_grid().to_plan_record())
+        with self.assertRaisesRegex(ValueError, "at least one"):
+            plan_sequence([], **args)
         products[-1] = dict(products[0])
         with self.assertRaisesRegex(ValueError, "distinct"):
             plan_sequence(products, **args)
@@ -923,19 +1037,20 @@ with dataset_lock(root):
     def test_timeseries_recipe_does_not_export_ancillaries(self):
         from sarpyx.pipelines.double_product.s1_insar import steps
         legacy = next(step for step in steps() if step.name == "TerrainCorrection")
-        current = next(step for step in steps(timeseries_output=True) if step.name == "TerrainCorrection")
+        current = next(step for step in steps(
+            timeseries_output=True, official_cells=[fixture_grid()],
+        ) if step.name == "TerrainCorrection")
         self.assertNotIn("save_dem", legacy.params)
         self.assertFalse(current.params["save_dem"])
         self.assertFalse(current.params["save_local_incidence_angle"])
         self.assertTrue(current.params["pair_bands_only"])
         self.assertTrue(current.params["align_to_standard_grid"])
-        self.assertEqual(current.params["standard_grid_origin_x"], 0.0)
-        self.assertEqual(current.params["standard_grid_origin_y"], 0.0)
+        self.assertEqual(current.params["standard_grid_origin_x"], 5.0)
+        self.assertEqual(current.params["standard_grid_origin_y"], 5.0)
         self.assertEqual(current.params["pixel_spacing_in_meter"], 10.0)
-        custom = next(step for step in steps(
-            timeseries_output=True, timeseries_grid_resolution=20.0)
-            if step.name == "TerrainCorrection")
-        self.assertEqual(custom.params["pixel_spacing_in_meter"], 20.0)
+        with self.assertRaisesRegex(ValueError, "10 m"):
+            steps(timeseries_output=True, timeseries_grid_resolution=20.0,
+                  official_cells=[fixture_grid()])
 
     def test_membership_is_per_cell_and_pair_requires_both_endpoints(self):
         table = pq.read_table(self.database)

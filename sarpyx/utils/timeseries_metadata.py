@@ -10,6 +10,7 @@ import re
 import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
+from math import isfinite
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -34,9 +35,10 @@ def _tag(element):
 
 def _number(text):
     try:
-        return float(text)
+        value = float(text)
     except (TypeError, ValueError):
         return None
+    return value if isfinite(value) else None
 
 
 def flatten_xml(root, source: str) -> list[dict]:
@@ -128,7 +130,7 @@ def doppler_records(root, source):
                 "source": source, "model": _tag(node), "polynomial": _tag(polynomial),
                 "azimuth_time": _child_text(node, "azimuthTime"),
                 "reference_slant_range_time_s": _number(_child_text(node, "t0")),
-                "coefficients": [float(v) for v in text.split()],
+                "coefficients": [_number(v) for v in text.split()],
             })
     return records
 
@@ -348,7 +350,10 @@ def merge_source_metadata(path, product, documents):
 def write_metadata_sidecar(path, rows):
     """Immutable flat sidecar; reject conflicting metadata at an existing path."""
     path = Path(path)
-    table = pa.Table.from_pylist(rows, schema=METADATA_SCHEMA)
+    table = pa.Table.from_pylist([
+        {**row, "numeric_value": _number(row.get("numeric_value"))}
+        for row in rows
+    ], schema=METADATA_SCHEMA)
     if path.exists():
         if not pq.read_table(path).equals(table):
             raise ValueError(f"Conflicting metadata sidecar: {path}")

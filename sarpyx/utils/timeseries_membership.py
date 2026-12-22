@@ -11,38 +11,53 @@ import pyarrow.parquet as pq
 
 from sarpyx.utils.timeseries_metadata import product_id
 
-PLANNED_STEPS = 12
-
-
-def pair_graph(step_count=PLANNED_STEPS):
-    """Return the fixed union of first-reference and consecutive edges.
+def pair_graph(step_count, pairing="both"):
+    """Return requested first-reference/consecutive edges for any sequence length.
 
     Edges are zero-based, ordered by (reference, secondary). Network membership
     is derived from these endpoints.
     """
-    if step_count != PLANNED_STEPS:
-        raise ValueError(f"Timeseries plans require exactly {PLANNED_STEPS} steps")
-    edges = sorted(
-        {(0, secondary) for secondary in range(1, step_count)}
-        | {(step, step + 1) for step in range(step_count - 1)}
-    )
+    if isinstance(step_count, bool) or not isinstance(step_count, int) or step_count < 1:
+        raise ValueError("A sequence requires a positive integer number of steps")
+    if pairing not in {"both", "reference", "adjacent"}:
+        raise ValueError("pairing must be both, reference or adjacent")
+    edges = set()
+    if pairing in {"both", "reference"}:
+        edges.update((0, secondary) for secondary in range(1, step_count))
+    if pairing in {"both", "adjacent"}:
+        edges.update((step, step + 1) for step in range(step_count - 1))
     result = [
         {
             "edge_index": index,
             "reference_step": reference,
             "secondary_step": secondary,
         }
-        for index, (reference, secondary) in enumerate(edges)
+        for index, (reference, secondary) in enumerate(sorted(edges))
     ]
-    if len(result) != 21 or [(e["reference_step"], e["secondary_step"])
-                             for e in result].count((0, 1)) != 1:
-        raise AssertionError("Invalid fixed 12-step pair graph")
     return result
 
 
+def planned_edges(plan):
+    """Validate a sequence's stable, explicitly addressed pair endpoints."""
+    count = len(plan.get("products", []))
+    if count < 1:
+        raise ValueError("A sequence requires at least one product")
+    edges = plan.get("edges", pair_graph(count))
+    seen = set()
+    for index, edge in enumerate(edges):
+        ref, sec = edge.get("reference_step"), edge.get("secondary_step")
+        if (edge.get("edge_index") != index
+                or isinstance(ref, bool) or not isinstance(ref, int)
+                or isinstance(sec, bool) or not isinstance(sec, int)
+                or not 0 <= ref < sec < count or (ref, sec) in seen):
+            raise ValueError("Invalid or duplicate planned pair endpoints/selectors")
+        seen.add((ref, sec))
+    return edges
+
+
 def plan_sequence(products, *, series_id, modality_id, cell_id, swath,
-                  grid):
-    """Validate and freeze a source-defined twelve-acquisition sequence.
+                  grid, pairing="both"):
+    """Resolve stable selectors for a nonempty ordered acquisition sequence.
 
     Each item is a mapping with ``product_name`` and ``time``. Ordering is
     preserved when supplied by source membership; callers without source order
@@ -50,12 +65,18 @@ def plan_sequence(products, *, series_id, modality_id, cell_id, swath,
     """
     if not all((series_id, modality_id, cell_id, swath)):
         raise ValueError("Source sequence keys are required")
+    from sarpyx.utils.timeseries_grid import grid_from_plan_record
+
+    resolved_grid = grid_from_plan_record(grid)
+    if resolved_grid.grid_cell != str(cell_id):
+        raise ValueError("Frozen official grid cell ID differs from sequence cell")
+    grid = resolved_grid.to_plan_record()
     products = list(products)
-    if len(products) != PLANNED_STEPS:
-        raise ValueError(f"Expected exactly {PLANNED_STEPS} planned products, got {len(products)}")
+    if not products:
+        raise ValueError("A sequence requires at least one product")
     names = [product_id(row["product_name"]) for row in products]
-    if len(set(names)) != PLANNED_STEPS:
-        raise ValueError("A sequence must contain 12 distinct product identities")
+    if len(set(names)) != len(names):
+        raise ValueError("A sequence must contain distinct product identities")
     times = [row.get("time") for row in products]
     if any(value is None for value in times):
         raise ValueError("Every planned product requires its expected sensing time")
@@ -69,13 +90,13 @@ def plan_sequence(products, *, series_id, modality_id, cell_id, swath,
             {"step_index": index, "product_name": name, "time": times[index]}
             for index, name in enumerate(names)
         ],
-        "edges": pair_graph(),
+        "edges": pair_graph(len(products), pairing),
     }
 
 
 def plan_source_sequences(database, *, modality_id, grid, swaths=None,
-                          source_order=None):
-    """Resolve all fixed plans for a source modality before workers launch.
+                          source_order=None, pairing="both", cell_ids=None):
+    """Resolve source membership/order before workers launch.
 
     The source database remains read-only. When no explicit source order mapping
     is supplied, products are sorted by UTC sensing time and then product ID.
@@ -92,9 +113,12 @@ def plan_source_sequences(database, *, modality_id, grid, swaths=None,
         source_order_column = None
     if source_order_column:
         columns.append(source_order_column)
-    table = pq.read_table(database, columns=columns, filters=[
+    filters = [
         ("modality", "=", "S1"), ("modality_id", "=", str(modality_id)),
-    ])
+    ]
+    if cell_ids is not None:
+        filters.append(("major_tom_id", "in", list(cell_ids)))
+    table = pq.read_table(database, columns=columns, filters=filters)
     rows = table.to_pylist()
     if not rows:
         raise ValueError(f"No source memberships for modality {modality_id}")
@@ -140,9 +164,11 @@ def plan_source_sequences(database, *, modality_id, grid, swaths=None,
         mode = next(iter(modes[cell]))
         planned_swaths = swaths or (("IW1", "IW2", "IW3") if mode == "IW" else (mode,))
         for swath in planned_swaths:
+            if cell not in grid:
+                raise ValueError(f"No frozen official grid record for membership cell {cell}")
             plan = plan_sequence(
                 products, series_id=series_id, modality_id=modality_id,
-                cell_id=cell, swath=swath, grid=grid,
+                cell_id=cell, swath=swath, grid=grid[cell], pairing=pairing,
             )
             for product in products:
                 owner = (product["product_name"], cell, swath)
@@ -153,33 +179,40 @@ def plan_source_sequences(database, *, modality_id, grid, swaths=None,
     return plans
 
 
-def plan_products_from_source(database, products, *, grid, swaths=None):
-    """Plan all source sequences covered by a complete task product list."""
+def plan_products_from_source(database, products, *, grid, swaths=None, pairing="both"):
+    """Resolve only requested products, using their ordinary source order."""
     identifiers = [product_id(value) for value in products]
-    if len(identifiers) != PLANNED_STEPS or len(set(identifiers)) != PLANNED_STEPS:
-        raise ValueError(f"Task input must contain exactly {PLANNED_STEPS} distinct products")
+    if not identifiers or len(set(identifiers)) != len(identifiers):
+        raise ValueError("Task input must contain one or more distinct products")
     spellings = [item + suffix for item in identifiers
                  for suffix in ("", ".SAFE", ".zip", ".SAFE.zip")]
     rows = pq.read_table(
-        database, columns=["modality_id"],
+        database, columns=["modality_id", "product_name"],
         filters=[("modality", "=", "S1"), ("product_name", "in", spellings)],
     ).to_pylist()
     modality_ids = sorted({row["modality_id"] for row in rows})
     if not modality_ids:
         raise ValueError("No task products have source memberships")
+    missing = set(identifiers) - {product_id(row["product_name"]) for row in rows}
+    if missing:
+        raise ValueError(f"Task products have no source memberships: {sorted(missing)}")
     plans = []
     ownership = {}
     for modality_id in modality_ids:
         for plan in plan_source_sequences(
             database, modality_id=modality_id, grid=grid,
-            swaths=swaths,
+            swaths=swaths, pairing=pairing, cell_ids=grid.keys(),
         ):
+            selected = [row for row in plan["products"] if row["product_name"] in identifiers]
+            if not selected:
+                continue
+            plan = plan_sequence(
+                selected, series_id=plan["series_id"], modality_id=plan["modality_id"],
+                cell_id=plan["cell_id"], swath=plan["swath"],
+                grid=grid[plan["cell_id"]],
+                pairing=pairing,
+            )
             planned = [row["product_name"] for row in plan["products"]]
-            if set(planned) != set(identifiers):
-                raise ValueError(
-                    f"Task products do not match complete source series "
-                    f"{plan['series_id']}/{plan['cell_id']}/{plan['swath']}"
-                )
             for product in planned:
                 owner = (product, plan["cell_id"], plan["swath"])
                 previous = ownership.setdefault(owner, (
@@ -188,7 +221,7 @@ def plan_products_from_source(database, products, *, grid, swaths=None):
                     raise ValueError(f"Overlapping source sequence ownership: {owner}")
             plans.append(plan)
     if not plans:
-        raise ValueError("No complete sequence plans resolved from source memberships")
+        raise ValueError("No sequence plans resolved from source memberships")
     return plans
 
 
@@ -200,10 +233,13 @@ SERIES_SCHEMA = pa.schema([
         "source_relative_path", "membership_source",
         "metadata_uri", "terrain_uri", "processing_fingerprint",
         "product_name", "master_product_name", "slave_product_name",
+        "grid_source_identity", "grid_transform_gdal", "grid_revision",
     )],
     ("sequence_index", pa.int64()), ("step_index", pa.int64()),
     ("edge_index", pa.int64()), ("terrain_sample_index", pa.int64()),
     ("height", pa.int64()), ("width", pa.int64()),
+    ("grid_epsg", pa.int64()), ("grid_height", pa.int64()),
+    ("grid_width", pa.int64()),
 ])
 
 

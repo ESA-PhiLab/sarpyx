@@ -39,6 +39,11 @@ SSM4SAR/src/
 SSM4SAR
 outputs/
 data/
+# Tiny pinned reference/evidence fixtures, not the global artifact or SAR data.
+!tests/data/
+/tests/data/*
+!tests/data/major_tom_pixel10m_fixture.json
+!tests/data/major_tom_snap_probe_20261222.json
 decoded_data/
 focused_data/
 compressed_data/

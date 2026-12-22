@@ -25,6 +25,7 @@ def steps(
     sentinel_subap_decompositions: list[int] | None = None,
     timeseries_output: bool = False,
     timeseries_grid_resolution: float = DEFAULT_PIXEL_SPACING_M,
+    official_cells=None,
     sentinel_pdec_window_size: int = PDEC_PARAMS["window_size"],
 ):
     subap_params = {
@@ -36,7 +37,7 @@ def steps(
     tc_params = {
         "map_projection": DEFAULT_MAP_PROJECTION,
         "pixel_spacing_in_meter": DEFAULT_PIXEL_SPACING_M,
-        **(snap_grid_alignment_params(timeseries_grid_resolution)
+        **(snap_grid_alignment_params(official_cells)
            if timeseries_output else {}),
         "source_bands": [sentinel_tc_source_band] if sentinel_tc_source_band else None,
         "save_selected_source_band": True,

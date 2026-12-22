@@ -1,4 +1,4 @@
-"""Low-level shared-array stores for the fixed 12/21 timeseries schema.
+"""Low-level shared arrays with per-sequence lengths and stable slot selectors.
 
 All records are slots in common arrays. This module intentionally contains no
 per-cell or per-sequence store creation.
@@ -12,10 +12,9 @@ import zarr
 from zarr.codecs import ZstdCodec
 
 from sarpyx.utils.timeseries import sensing_time_ns
-from sarpyx.utils.timeseries_membership import PLANNED_STEPS, pair_graph
+from sarpyx.utils.timeseries_membership import planned_edges
 
 POLARIZATIONS = ("HH", "HV", "VH", "VV")
-EDGE_COUNT = 21
 
 
 def _create(group, name, shape, dtype, dims, *, chunks, fill_value,
@@ -66,7 +65,8 @@ def _write_raster_slot(array, row, slot, pol, plane):
         raise ValueError(f"Raster shard read-back failed: {array.name}")
 
 
-def create_shared_store(path, kind, height, width, *, resolution=10.0):
+def create_shared_store(path, kind, height, width, *, resolution=10.0,
+                        grid_provenance=None, grid_records=None):
     """Create an empty shared acquisition/pair/terrain Zarr v3 store."""
     if kind not in {"acquisitions", "pairs", "terrain"}:
         raise ValueError(f"Unknown shared store kind: {kind}")
@@ -79,8 +79,9 @@ def create_shared_store(path, kind, height, width, *, resolution=10.0):
     root = zarr.open_group(str(path), mode="w", zarr_format=3)
     root.attrs.update({"role": kind, "height": height, "width": width,
                        "resolution_m": float(resolution),
-                       "lattice_origin_x_m": 0.0, "lattice_origin_y_m": 0.0,
-                       "affine_convention": "GDAL pixel-edge, north-up"})
+                       "grid_authority": "Major-TOM/Spatial-Reference-Grid",
+                       "grid_provenance": dict(grid_provenance or {}),
+                       "grid_records": dict(grid_records or {})})
     root.attrs["shape"] = [height, width]
     root.attrs["polarizations"] = list(POLARIZATIONS)
     if kind == "terrain":
@@ -111,29 +112,29 @@ def create_shared_store(path, kind, height, width, *, resolution=10.0):
     cy, sy = _spatial_layout(height)
     cx, sx = _spatial_layout(width)
     if kind == "acquisitions":
-        _create(root, "gslc", (0, 12, 4, height, width), "complex64",
+        _create(root, "gslc", (0, 0, 4, height, width), "complex64",
                 (axis, "step", "pol", "y", "x"),
                 chunks=(1, 1, 1, cy, cx), shards=(1, 4, 1, sy, sx),
                 fill_value=complex(np.nan, np.nan))
-        _create(root, "finite_support", (0, 12, 4, height, width), "bool",
+        _create(root, "finite_support", (0, 0, 4, height, width), "bool",
                 (axis, "step", "pol", "y", "x"),
                 chunks=(1, 1, 1, cy, cx), shards=(1, 4, 1, sy, sx),
                 fill_value=False)
-        _create(root, "time", (0, 12), "int64", (axis, "step"),
-                chunks=(1024, 12), fill_value=-1,
+        _create(root, "time", (0, 0), "int64", (axis, "step"),
+                chunks=(128, 64), fill_value=-1,
                 attrs={"units": "nanoseconds since 1970-01-01 00:00:00",
                        "calendar": "proleptic_gregorian", "time_scale": "UTC"})
         for name in ("product_name", "track", "series_id", "modality_id", "cell_id", "swath"):
             dims = (axis, "step") if name in {"product_name", "track"} else (axis,)
-            chunks = (1024, 12) if len(dims) == 2 else (1024,)
-            _create(root, name, (0, 12) if len(dims) == 2 else (0,), "str",
+            chunks = (128, 64) if len(dims) == 2 else (1024,)
+            _create(root, name, (0, 0) if len(dims) == 2 else (0,), "str",
                     dims, chunks=chunks, fill_value="")
-        _create(root, "observation_present", (0, 12), "bool",
-                (axis, "step"), chunks=(1024, 12), fill_value=False)
-        _create(root, "terrain_sample_index", (0, 12), "int64",
-                (axis, "step"), chunks=(1024, 12), fill_value=-1)
-        _create(root, "pol_present", (0, 12, 4), "bool",
-                (axis, "step", "pol"), chunks=(1024, 12, 4), fill_value=False)
+        _create(root, "observation_present", (0, 0), "bool",
+                (axis, "step"), chunks=(128, 64), fill_value=False)
+        _create(root, "terrain_sample_index", (0, 0), "int64",
+                (axis, "step"), chunks=(128, 64), fill_value=-1)
+        _create(root, "pol_present", (0, 0, 4), "bool",
+                (axis, "step", "pol"), chunks=(128, 64, 4), fill_value=False)
         _create(root, "epsg", (0,), "int32", (axis,), chunks=(1024,), fill_value=-1)
         _create(root, "transform", (0, 6), "float64", (axis, "affine_coefficient"),
                 chunks=(1024, 6), fill_value=np.nan)
@@ -145,29 +146,29 @@ def create_shared_store(path, kind, height, width, *, resolution=10.0):
             ("unwrapped_phase_topo", "float32", np.nan),
             ("unwrapped_phase_defo", "float32", np.nan),
         ):
-            _create(root, name, (0, EDGE_COUNT, 4, height, width), dtype,
+            _create(root, name, (0, 0, 4, height, width), dtype,
                     (axis, "edge", "pol", "y", "x"),
                     chunks=(1, 1, 1, cy, cx), shards=(1, 4, 1, sy, sx),
                     fill_value=fill)
-        _create(root, "pair_present", (0, EDGE_COUNT), "bool",
-                (axis, "edge"), chunks=(1024, EDGE_COUNT), fill_value=False)
-        _create(root, "pol_present", (0, EDGE_COUNT, 4), "bool",
-                (axis, "edge", "pol"), chunks=(1024, EDGE_COUNT, 4), fill_value=False)
+        _create(root, "pair_present", (0, 0), "bool",
+                (axis, "edge"), chunks=(128, 64), fill_value=False)
+        _create(root, "pol_present", (0, 0, 4), "bool",
+                (axis, "edge", "pol"), chunks=(128, 64, 4), fill_value=False)
         for name in ("reference_product", "secondary_product"):
-            _create(root, name, (0, EDGE_COUNT), "str", (axis, "edge"),
-                    chunks=(1024, EDGE_COUNT), fill_value="")
-        for name, dtype, values in (
-            ("reference_step", "int8", [e["reference_step"] for e in pair_graph()]),
-            ("secondary_step", "int8", [e["secondary_step"] for e in pair_graph()]),
-        ):
-            _create(root, name, (EDGE_COUNT,), dtype, ("edge",), chunks=(EDGE_COUNT,),
-                    fill_value=0, attrs={"fixed_coordinate": True})
-            root[name][:] = values
+            _create(root, name, (0, 0), "str", (axis, "edge"),
+                    chunks=(128, 64), fill_value="")
+        for name in ("reference_step", "secondary_step"):
+            _create(root, name, (0, 0), "int64", (axis, "edge"),
+                    chunks=(128, 64), fill_value=-1)
+        _create(root, "edge_count", (0,), "int64", (axis,),
+                chunks=(1024,), fill_value=0)
         for name in ("series_id", "modality_id", "cell_id", "swath"):
             _create(root, name, (0,), "str", (axis,), chunks=(1024,), fill_value="")
         _create(root, "epsg", (0,), "int32", (axis,), chunks=(1024,), fill_value=-1)
         _create(root, "transform", (0, 6), "float64", (axis, "affine_coefficient"),
                 chunks=(1024, 6), fill_value=np.nan)
+    _create(root, "step_count", (0,), "int64", (axis,),
+            chunks=(1024,), fill_value=0)
     _coordinates(root, "step" if kind == "acquisitions" else "edge", resolution=resolution)
     return root
 
@@ -178,21 +179,33 @@ def allocate_sequence(acquisitions, pairs, plan, *, epsg, transform, tracks=None
         if group.attrs.get("role") != role:
             raise ValueError(f"Expected shared {role} store")
     key = tuple(str(plan[name]) for name in ("series_id", "modality_id", "cell_id", "swath"))
-    aq_keys = [tuple(str(group[name][row]) for name in ("series_id", "modality_id", "cell_id", "swath"))
+    aq_keys = [tuple(str(acquisitions[name][row]) for name in ("series_id", "modality_id", "cell_id", "swath"))
                for row in range(acquisitions["cell_id"].shape[0])]
-    pair_keys = [tuple(str(group[name][row]) for name in ("series_id", "modality_id", "cell_id", "swath"))
+    pair_keys = [tuple(str(pairs[name][row]) for name in ("series_id", "modality_id", "cell_id", "swath"))
                  for row in range(pairs["cell_id"].shape[0])]
     if aq_keys != pair_keys:
         raise ValueError("Acquisition/pair source sequence rows disagree")
     products = [str(row["product_name"]) for row in plan["products"]]
     times = [int(row["time_ns"]) if "time_ns" in row else
              sensing_time_ns(row["product_name"], row.get("time")) for row in plan["products"]]
-    if len(products) != PLANNED_STEPS or len(set(products)) != PLANNED_STEPS:
-        raise ValueError("A source plan requires twelve distinct products")
+    count = len(products)
+    if not count or len(set(products)) != count:
+        raise ValueError("A source plan requires one or more distinct products")
+    edges = planned_edges(plan)
+    track_values = list(tracks) if tracks is not None else [""] * count
+    if len(track_values) != count:
+        raise ValueError("Expected actual track coordinates for every planned product")
     if key in aq_keys:
         index = aq_keys.index(key)
-        if (acquisitions["product_name"][index, :].tolist() != products or
-                acquisitions["time"][index, :].tolist() != times):
+        if (int(acquisitions["step_count"][index]) != count
+                or acquisitions["product_name"][index, :count].tolist() != products
+                or acquisitions["time"][index, :count].tolist() != times
+                or int(pairs["step_count"][index]) != count
+                or int(pairs["edge_count"][index]) != len(edges)
+                or pairs["reference_step"][index, :len(edges)].tolist() !=
+                   [edge["reference_step"] for edge in edges]
+                or pairs["secondary_step"][index, :len(edges)].tolist() !=
+                   [edge["secondary_step"] for edge in edges]):
             raise ValueError("Existing sequence conflicts with its frozen source plan")
         for group in (acquisitions, pairs):
             if int(group["epsg"][index]) != int(epsg) or not np.array_equal(
@@ -206,28 +219,41 @@ def allocate_sequence(acquisitions, pairs, plan, *, epsg, transform, tracks=None
             if overlap:
                 raise ValueError(f"Overlapping (product,cell,swath) ownership: {sorted(overlap)}")
     index = len(aq_keys)
-    for group in (acquisitions, pairs):
+    for group, axis, extent in ((acquisitions, "step", count), (pairs, "edge", len(edges))):
+        capacity = max(group[axis].shape[0], extent)
         for _, array in _arrays(group):
             dims = tuple(array.metadata.dimension_names or ())
+            shape = list(array.shape)
+            if axis in dims:
+                shape[dims.index(axis)] = capacity
             if dims and dims[0] == "sequence":
-                array.resize((index + 1, *array.shape[1:]))
-    track_values = list(tracks or [""] * PLANNED_STEPS)
-    if len(track_values) != PLANNED_STEPS:
-        raise ValueError("Expected actual track coordinates for all twelve products")
+                shape[0] = index + 1
+            if tuple(shape) != array.shape:
+                array.resize(tuple(shape))
+        group[axis][:] = np.arange(capacity, dtype=np.int64)
     for group in (acquisitions, pairs):
         for name, value in zip(("series_id", "modality_id", "cell_id", "swath"), key):
             group[name][index] = value
         group["epsg"][index] = int(epsg)
         group["transform"][index, :] = transform
-    acquisitions["product_name"][index, :] = products
-    acquisitions["track"][index, :] = track_values
-    acquisitions["time"][index, :] = times
-    for edge in pair_graph():
+        group["step_count"][index] = count
+    acquisitions["product_name"][index, :count] = products
+    acquisitions["track"][index, :count] = track_values
+    acquisitions["time"][index, :count] = times
+    pairs["edge_count"][index] = len(edges)
+    for edge in edges:
         e, ref, sec = edge["edge_index"], edge["reference_step"], edge["secondary_step"]
+        pairs["reference_step"][index, e] = ref
+        pairs["secondary_step"][index, e] = sec
         pairs["reference_product"][index, e] = products[ref]
         pairs["secondary_product"][index, e] = products[sec]
         # Endpoint identity and time remain derivable from acquisition coordinates.
-    if acquisitions["product_name"][index, :].tolist() != products:
+    if (acquisitions["product_name"][index, :count].tolist() != products
+            or acquisitions["time"][index, :count].tolist() != times
+            or pairs["reference_step"][index, :len(edges)].tolist() !=
+               [edge["reference_step"] for edge in edges]
+            or pairs["secondary_step"][index, :len(edges)].tolist() !=
+               [edge["secondary_step"] for edge in edges]):
         raise ValueError("Sequence allocation read-back verification failed")
     return index
 
@@ -295,8 +321,10 @@ def publish_slot(group, *, row, slot, kind, polarization_data, required_arrays,
     """
     if kind not in {"acquisition", "pair"}:
         raise ValueError("kind must be acquisition or pair")
-    limit = PLANNED_STEPS if kind == "acquisition" else EDGE_COUNT
-    if not (0 <= int(row) < group["cell_id"].shape[0] and 0 <= int(slot) < limit):
+    if not 0 <= int(row) < group["cell_id"].shape[0]:
+        raise IndexError("Shared-array sequence selector is outside the planned axes")
+    limit = int(group["step_count" if kind == "acquisition" else "edge_count"][row])
+    if not 0 <= int(slot) < limit:
         raise IndexError("Shared-array selector is outside the planned axes")
     expected_identity = (
         group["product_name"][row, slot] if kind == "acquisition"
@@ -376,13 +404,13 @@ def register_optional_array(group, variable_path, *, dtype, attributes=None):
             continue
         count = group["cell_id"].shape[0]
         if is_mask:
-            shape = (count, PLANNED_STEPS if role == "acquisitions" else EDGE_COUNT)
+            shape = (count, group["step" if role == "acquisitions" else "edge"].shape[0])
             dims = ("sequence", "step" if role == "acquisitions" else "edge")
-            chunks = (1024, shape[1])
+            chunks = (128, 64)
             fill = False
         elif role == "acquisitions":
             h, w = group.attrs["shape"]
-            shape = (count, PLANNED_STEPS, h, w)
+            shape = (count, group["step"].shape[0], h, w)
             dims = ("sequence", "step", "y", "x")
             cy, sy = _spatial_layout(h)
             cx, sx = _spatial_layout(w)
@@ -409,6 +437,9 @@ def write_optional_slot(group, variable_path, *, row, slot, data):
         availability_path = "/".join(("availability", *str(variable_path).split("/")))
     if group.attrs.get("role") != "acquisitions":
         raise ValueError("This writer currently supports acquisition optional fields only")
+    if (not 0 <= row < group["cell_id"].shape[0]
+            or not 0 <= slot < int(group["step_count"][row])):
+        raise IndexError("Optional raster selector is outside the sequence")
     target = group[variable_path]
     value = np.asarray(data)
     if value.shape != tuple(target.shape[-2:]):
@@ -443,8 +474,6 @@ def _coordinates(group, axis, *, resolution=10.0):
     group["x"][:] = (np.arange(group.attrs["shape"][1]) + 0.5) * resolution
     group["y"][:] = -(np.arange(group.attrs["shape"][0]) + 0.5) * resolution
     if axis == "step":
-        _create(group, "step", (12,), "int8", ("step",), chunks=(12,), fill_value=0)
-        group["step"][:] = np.arange(12, dtype=np.int8)
+        _create(group, "step", (0,), "int64", ("step",), chunks=(1024,), fill_value=-1)
     elif axis == "edge":
-        _create(group, "edge", (EDGE_COUNT,), "int8", ("edge",), chunks=(EDGE_COUNT,), fill_value=0)
-        group["edge"][:] = np.arange(EDGE_COUNT, dtype=np.int8)
+        _create(group, "edge", (0,), "int64", ("edge",), chunks=(1024,), fill_value=-1)

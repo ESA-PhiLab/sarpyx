@@ -1,6 +1,8 @@
 import inspect
 from pathlib import Path
 
+import pytest
+
 from sarpyx.pipelines.double_product import s1_insar, snap2stamps
 from sarpyx.pipelines.single_product import biomass, csg, nisar, s1_strip, s1_tops, tsx
 from sarpyx.snapflow.insar import run_insar_pipeline
@@ -29,10 +31,18 @@ def test_sentinel_tops_pipeline_lists_explicit_operations():
 
 
 def test_sentinel_recipes_apply_custom_pdec_window():
+    from shapely.geometry import box
+    from sarpyx.utils.timeseries_grid import OfficialCellGrid
+    grid = OfficialCellGrid.from_record({
+        "grid_cell": "cell", "utm_crs": "EPSG:32633",
+        "utm_footprint": box(500000, 4599970, 500040, 4600000),
+        "geotransform": [500000, 10, 0, 4600000, 0, -10],
+    })
     for module in (s1_tops, s1_strip):
         for timeseries_output in (False, True):
             (pdec,) = [step for step in module.steps(
-                sentinel_pdec_window_size=3, timeseries_output=timeseries_output
+                sentinel_pdec_window_size=3, timeseries_output=timeseries_output,
+                official_cells=[grid],
             ) if step.save_as == "pdec"]
             assert pdec.params["window_size"] == 3
 
@@ -119,21 +129,53 @@ def test_insar_pipeline_declares_snapflow_v2_steps():
     assert [step.name for step in recipe] == [
         "TopsarSplit",
         "ApplyOrbitFile",
+        "Calibration",
         "TopsarSplit",
         "ApplyOrbitFile",
+        "Calibration",
         "TopsarCoregistration",
         "Deburst",
         "Interferogram",
         "TopoPhaseRemoval",
+        "SnaphuUnwrap",
         "TerrainCorrection",
         "WorldSARTiling",
     ]
     assert recipe[0].params["subswath"] == "IW2"
     assert recipe[1].params["continue_on_fail"] is True
-    assert recipe[3].params["continue_on_fail"] is True
-    assert recipe[4].params["use_esd"] is False
-    assert recipe[-2].params["source_ref"] == "topo"
+    assert recipe[4].params["continue_on_fail"] is True
+    coreg = next(step for step in recipe if step.name == "TopsarCoregistration")
+    assert coreg.params["use_esd"] is False
+    unwrap = next(step for step in recipe if step.name == "SnaphuUnwrap")
+    assert unwrap.params["topographic_ref"] == "ifg"
+    assert unwrap.params["source_ref"] == "topo"
+    assert next(step for step in recipe if step.name == "TerrainCorrection").params["source_ref"] == "topo_with_unwrapped"
     assert recipe[-1].params["intermediate_ref"] == "terrain_corrected"
+
+
+def test_insar_aoi_applies_same_polygon_to_both_phase_inputs():
+    aoi = "POLYGON ((0 0, 1 0, 1 1, 0 1, 0 0))"
+    recipe = s1_insar.steps(aoi_wkt=aoi)
+    ifg, topo, unwrap = recipe[-5:-2]
+    assert ifg.params["geo_region"] == topo.params["geo_region"] == aoi
+    assert unwrap.params["topographic_ref"] == ifg.save_as
+    assert unwrap.params["source_ref"] == topo.save_as
+
+
+def test_snaphu_uses_one_tile_for_small_aois_and_limits_large_tiles():
+    from sarpyx.snapflow.snaphu import solver_grid
+
+    options = dict(single_tile=False, tile_size=3000, tile_overlap=160, max_single_tile_pixels=6_000_000)
+    assert solver_grid(1093, 4212, **options) == (1, 1)
+    assert solver_grid(1106, 4629, **options) == (1, 1)
+    assert solver_grid(2000, 3000, **options) == (1, 1)
+    assert solver_grid(2700, 2700, **options) == (2, 1)
+    for height, width in ((5000, 5000), (12_000, 24_000)):
+        rows, cols = solver_grid(height, width, **options)
+        tile_height = (height + (rows - 1) * 160 + rows - 1) // rows
+        tile_width = (width + (cols - 1) * 160 + cols - 1) // cols
+        assert max(tile_height, tile_width) <= 3000
+        assert tile_height * tile_width <= 6_000_000
 
 
 def test_declared_insar_runtime_executes_recipe(monkeypatch, tmp_path: Path):
@@ -157,6 +199,10 @@ def test_declared_insar_runtime_executes_recipe(monkeypatch, tmp_path: Path):
         def apply_orbit_file(self, **kwargs):
             return self._out("orbit")
 
+        def calibration(self, **kwargs):
+            calls.append(("calibration_kwargs", self.product, kwargs))
+            return self._out("cal")
+
         def topsar_coregistration(self, **kwargs):
             calls.append(("coreg_kwargs", kwargs["master_product"], kwargs["slave_product"], kwargs["use_esd"]))
             return self._out("coreg")
@@ -173,13 +219,40 @@ def test_declared_insar_runtime_executes_recipe(monkeypatch, tmp_path: Path):
         def topo_phase_removal(self, **kwargs):
             return self._out("topo")
 
-        def terrain_correction(self, **kwargs):
+        def terrain_correction(self, output_name, **kwargs):
+            assert self.product.name == "unwrapped.dim"
+            assert output_name == "topo_TC"
+            assert kwargs["img_resampling_method"] == "BILINEAR_INTERPOLATION"
             return self._out("tc")
 
         def last_error_summary(self):
             return "failed"
 
     monkeypatch.setattr("sarpyx.snapflow.insar.GPT", FakeGPT)
+
+    def unwrap(gpt, source, mode, workdir, *, single_tile, tile_overlap, tile_size,
+               max_single_tile_pixels, coherence_floor):
+        assert not single_tile
+        assert coherence_floor is None
+        assert tile_overlap == 160
+        assert tile_size == 3000
+        assert max_single_tile_pixels == 6_000_000
+        calls.append((mode, source.name))
+        return {mode: workdir / f"{mode}.hdr"}
+
+    def merge(gpt, source, phases, workdir):
+        assert source.name == "topo.dim"
+        assert set(phases) == {"TOPO", "DEFO"}
+        return gpt._out("unwrapped")
+
+    def terrain_correct(gpt, source, params, create_gpt, *, phase_kernel):
+        assert phase_kernel == "BISINC_21_POINT_INTERPOLATION"
+        return gpt.terrain_correction(**params)
+
+    monkeypatch.setattr("sarpyx.snapflow.snaphu.snaphu_executable", lambda: "/fake/snaphu")
+    monkeypatch.setattr("sarpyx.snapflow.snaphu.unwrap", unwrap)
+    monkeypatch.setattr("sarpyx.snapflow.snaphu.merge_unwrapped", merge)
+    monkeypatch.setattr("sarpyx.snapflow.snaphu.terrain_correct_unwrapped", terrain_correct)
     master = tmp_path / "master.SAFE"
     slave = tmp_path / "slave.SAFE"
     master.mkdir()
@@ -189,20 +262,68 @@ def test_declared_insar_runtime_executes_recipe(monkeypatch, tmp_path: Path):
         master,
         slave,
         tmp_path / "out",
-        recipe=s1_insar.steps(subswath="IW2", selected_polarisations=["VV"], use_esd=False),
+        recipe=s1_insar.steps(subswath="IW2", selected_polarisations=["VV"], use_esd=False,
+                              unwrapped_resampling_method="BISINC_21_POINT_INTERPOLATION"),
         gpt_path="/fake/gpt",
     )
 
     assert Path(result).name == "tc.dim"
-    assert [call[0] for call in calls if call[0] != "coreg_kwargs"] == [
+    assert [call[0] for call in calls if call[0] not in {"coreg_kwargs", "calibration_kwargs"}] == [
         "split",
         "orbit",
+        "cal",
         "split",
         "orbit",
+        "cal",
         "coreg",
         "deburst",
         "ifg",
         "topo",
+        "TOPO",
+        "DEFO",
+        "unwrapped",
         "tc",
     ]
-    assert ("coreg_kwargs", tmp_path / "out" / "master" / "orbit.dim", tmp_path / "out" / "slave" / "orbit.dim", False) in calls
+    assert ("TOPO", "ifg.dim") in calls
+    assert ("DEFO", "topo.dim") in calls
+    assert ("coreg_kwargs", tmp_path / "out" / "master" / "cal.dim", tmp_path / "out" / "slave" / "cal.dim", False) in calls
+    calibration_calls = [call for call in calls if call[0] == "calibration_kwargs"]
+    assert [(call[1], call[2]["output_complex"]) for call in calibration_calls] == [
+        (tmp_path / "out" / "master" / "orbit.dim", True),
+        (tmp_path / "out" / "slave" / "orbit.dim", True),
+    ]
+
+
+def test_insar_calibration_failure_stops_recipe(monkeypatch, tmp_path):
+    from sarpyx.snapflow import insar
+
+    calls = []
+
+    class FakeGPT:
+        def __init__(self, product, outdir, **kwargs):
+            self.product, self.outdir = Path(product), Path(outdir)
+            self.outdir.mkdir(parents=True, exist_ok=True)
+
+        def topsar_split(self, **kwargs):
+            calls.append("split")
+            return self.outdir / "split.dim"
+
+        def apply_orbit_file(self, **kwargs):
+            calls.append("orbit")
+            return self.outdir / "orbit.dim"
+
+        def calibration(self, **kwargs):
+            calls.append("calibration")
+            return None
+
+        def last_error_summary(self):
+            return "fake calibration error"
+
+    monkeypatch.setattr(insar, "GPT", FakeGPT)
+    monkeypatch.setattr("sarpyx.snapflow.snaphu.snaphu_executable", lambda: "/fake/snaphu")
+    with pytest.raises(RuntimeError, match="Calibration failed: fake calibration error"):
+        insar.run_insar_pipeline(
+            tmp_path / "master.SAFE", tmp_path / "slave.SAFE", tmp_path / "out",
+            recipe=s1_insar.steps(),
+        )
+    assert calls == ["split", "orbit", "calibration"]
