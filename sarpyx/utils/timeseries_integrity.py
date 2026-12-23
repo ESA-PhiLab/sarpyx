@@ -48,15 +48,25 @@ def write_checksums(dataset):
     with tempfile.NamedTemporaryFile(mode="w", dir=root, delete=False) as stage:
         stage.writelines(lines)
         temporary = Path(stage.name)
-    temporary.replace(root / "checksums.sha256")
+    try:
+        temporary.replace(root / "checksums.sha256")
+    finally:
+        temporary.unlink(missing_ok=True)
+    return len(lines)
 
 
 def verify_checksums(dataset, *, strict=True):
     """Raise on missing/modified files and, by default, unlisted files."""
     root = Path(dataset)
+    inventory = root / "checksums.sha256"
+    if not inventory.is_file():
+        raise ValueError(
+            f"Missing checksum inventory at {inventory}; run "
+            "`sarpyx verify-timeseries DATASET --write-checksums` to create it"
+        )
     files = dataset_files(root)
     listed = set()
-    for line in (root / "checksums.sha256").read_text().splitlines():
+    for line in inventory.read_text().splitlines():
         digest, separator, name = line.partition("  ")
         if (not separator or len(digest) != 64
                 or any(c not in "0123456789abcdef" for c in digest)
@@ -68,36 +78,3 @@ def verify_checksums(dataset, *, strict=True):
     if strict and set(files) != listed:
         raise ValueError(f"Unlisted dataset files: {sorted(set(files) - listed)}")
     return len(listed)
-
-
-def verify_finite_samples(dataset):
-    """Verify every numeric Zarr array and floating-point Parquet column."""
-    import numpy as np
-    import pyarrow as pa
-    import pyarrow.compute as pc
-    import pyarrow.parquet as pq
-    import zarr
-
-    def check_group(group, path):
-        count = 0
-        for name, array in group.arrays():
-            if array.dtype.kind in "fc":
-                if not np.isfinite(array.fill_value) or not np.isfinite(array[...]).all():
-                    raise ValueError(f"Nonfinite samples or fill value in {path}/{name}")
-            count += 1
-        for name, child in group.groups():
-            count += check_group(child, path / name)
-        return count
-
-    root = Path(dataset)
-    arrays = sum(check_group(zarr.open_group(str(path), mode="r"), path)
-                 for path in root.rglob("*.zarr"))
-    for path in root.rglob("*.parquet"):
-        parquet = pq.ParquetFile(path)
-        columns = [field.name for field in parquet.schema_arrow if pa.types.is_floating(field.type)]
-        if columns:
-            for batch in parquet.iter_batches(columns=columns):
-                for name, column in zip(columns, batch.columns, strict=True):
-                    if pc.any(pc.invert(pc.is_finite(column))).as_py():
-                        raise ValueError(f"Nonfinite values in {path}/{name}")
-    return arrays

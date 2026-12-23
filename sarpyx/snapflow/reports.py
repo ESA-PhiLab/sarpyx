@@ -9,7 +9,7 @@ import pandas as pd
 
 from sarpyx.utils.io import read_h5
 from sarpyx.utils.meta import normalize_sar_timestamp
-from sarpyx.utils.worldsar_h5 import (
+from sarpyx.utils.worldsar_tiles import (
     enrich_validation_results_with_h5_structure,
     resolve_expected_band_names_from_dim_product,
     validate_h5_tile,

@@ -42,11 +42,9 @@
 
 ```bash
 sarpyx --help           # Top-level command dispatcher
-sarpyx worldsar --help  # WorldSAR preprocessing, tiling, validation, H5-to-Zarr
 sarpyx pipeline --help  # Explicit built-in or external pipeline recipes
 sarpyx publish-timeseries --help  # Publish validated WorldSAR tiles and metadata
 sarpyx verify-timeseries --help   # Verify all stored dataset files
-sarpyx-worldsar --help  # Compatibility WorldSAR entry point
 sarpyx-pipeline --help  # Compatibility pipeline entry point
 ```
 
@@ -78,7 +76,6 @@ Verify the installation:
 ```bash
 gpt -h
 sarpyx --help
-sarpyx worldsar --help
 sarpyx pipeline --help
 ```
 
@@ -131,7 +128,9 @@ mkdir -p ./grid
 docker compose up
 ```
 
-You can also pass `--grid-path` to `sarpyx worldsar`.
+The retired `sarpyx worldsar` command and `sarpyx-worldsar` entry point are no
+longer available. Use the explicit `sarpyx pipeline` command for processing and
+the timeseries planning/publication commands for frozen-plan workflows.
 
 ## Project Links
 

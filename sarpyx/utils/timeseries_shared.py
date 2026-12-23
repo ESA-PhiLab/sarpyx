@@ -44,13 +44,6 @@ def _arrays(group):
             yield f"{name}/{child_name}", array
 
 
-def _write_coordinate_row(array, row, value):
-    """Write and read back one ordinary coordinate row."""
-    array[row, ...] = value
-    if not np.array_equal(array[row, ...], value, equal_nan=True):
-        raise ValueError(f"Coordinate read-back failed: {array.name}")
-
-
 def _write_coordinate_slot(array, row, slot, value):
     """Write and read back one coordinate slot."""
     array[row, slot, ...] = value
@@ -65,8 +58,7 @@ def _write_raster_slot(array, row, slot, pol, plane):
         raise ValueError(f"Raster shard read-back failed: {array.name}")
 
 
-def create_shared_store(path, kind, height, width, *, resolution=10.0,
-                        grid_provenance=None, grid_records=None):
+def create_shared_store(path, kind, height, width, *, resolution=10.0):
     """Create an empty shared acquisition/pair/terrain Zarr v3 store."""
     if kind not in {"acquisitions", "pairs", "terrain"}:
         raise ValueError(f"Unknown shared store kind: {kind}")
@@ -78,10 +70,7 @@ def create_shared_store(path, kind, height, width, *, resolution=10.0,
     path.parent.mkdir(parents=True, exist_ok=True)
     root = zarr.open_group(str(path), mode="w", zarr_format=3)
     root.attrs.update({"role": kind, "height": height, "width": width,
-                       "resolution_m": float(resolution),
-                       "grid_authority": "Major-TOM/Spatial-Reference-Grid",
-                       "grid_provenance": dict(grid_provenance or {}),
-                       "grid_records": dict(grid_records or {})})
+                       "resolution_m": float(resolution)})
     root.attrs["shape"] = [height, width]
     root.attrs["polarizations"] = list(POLARIZATIONS)
     if kind == "terrain":
@@ -173,7 +162,9 @@ def create_shared_store(path, kind, height, width, *, resolution=10.0,
     return root
 
 
-def allocate_sequence(acquisitions, pairs, plan, *, epsg, transform, tracks=None):
+def allocate_sequence(
+    acquisitions, pairs, plan, *, epsg, transform, tracks=None, validate_only=False,
+):
     """Append or resolve a stable source-tuple row in both shared stores."""
     for group, role in ((acquisitions, "acquisitions"), (pairs, "pairs")):
         if group.attrs.get("role") != role:
@@ -218,6 +209,8 @@ def allocate_sequence(acquisitions, pairs, plan, *, epsg, transform, tracks=None
             overlap = prior.intersection(products)
             if overlap:
                 raise ValueError(f"Overlapping (product,cell,swath) ownership: {sorted(overlap)}")
+    if validate_only:
+        return None
     index = len(aq_keys)
     for group, axis, extent in ((acquisitions, "step", count), (pairs, "edge", len(edges))):
         capacity = max(group[axis].shape[0], extent)
@@ -279,7 +272,6 @@ def allocate_terrain(terrain, *, cell_id, track, swath, source_acquisition_id,
             array.resize((index + 1, *array.shape[1:]))
     for name, value in (
         ("cell_id", cell_id), ("track", track), ("swath", swath),
-        ("source_acquisition_id", source_acquisition_id),
         ("source_acquisition_id", source_acquisition_id),
     ):
         terrain[name][index] = str(value)

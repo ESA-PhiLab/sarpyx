@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import tempfile
+from pathlib import Path
 
 
 def add_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
@@ -31,8 +34,6 @@ def add_pipeline_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--product-wkt", dest="product_wkt", type=str, default=None)
     parser.add_argument("--grid-registry", dest="grid_registry", type=str, default=None,
                         help="Indexed pinned Major TOM pixel-10m registry")
-    parser.add_argument("--grid-path", dest="grid_path", type=str, default=None,
-                        help=argparse.SUPPRESS)
     parser.add_argument(
         "--sequence-plan", dest="sequence_plan", type=str, default=None,
         help="Frozen membership and exact per-cell official grids for this task.",
@@ -84,47 +85,6 @@ def run_pipeline_target(*args, **kwargs):
     return dispatch(*args, **kwargs)
 
 
-def _has_worldsar_tiling_step(pipeline: str, params: dict[str, object]) -> bool:
-    spec = _builtin_pipelines().get(pipeline)
-    if spec is None:
-        return False
-    steps = getattr(spec.module, "steps", None)
-    if steps is None:
-        return False
-    # This is only a warning inspection, before the runner resolves the frozen
-    # plan. Do not construct the timeseries recipe without its official grids
-    # and measured SNAP convention: that would reject every valid CLI run.
-    warning_params = dict(params)
-    if warning_params.get("timeseries_output"):
-        warning_params["timeseries_output"] = False
-    return any(
-        getattr(step, "name", None) == "WorldSARTiling"
-        for step in steps(**warning_params)
-    )
-
-
-def _pipeline_warnings(args, params: dict[str, object]) -> list[str]:
-    if not _has_worldsar_tiling_step(args.pipeline, params):
-        return []
-    warnings = []
-    has_grid = bool(args.grid_registry or args.sequence_plan)
-    if args.cuts_outdir:
-        if not has_grid:
-            warnings.append(
-                "No --grid-registry or --sequence-plan was supplied; tiling "
-                "will fail rather than use a legacy grid."
-            )
-        if not args.product_wkt:
-            warnings.append("--product-wkt was not supplied; sarpyx will derive the tiling footprint from the processed raster when possible.")
-    elif has_grid:
-        warnings.append("--cuts-outdir was not supplied; using the default output tiles directory.")
-        if not args.product_wkt:
-            warnings.append("--product-wkt was not supplied; sarpyx will derive the tiling footprint from the processed raster when possible.")
-    else:
-        warnings.append("--cuts-outdir and official grid inputs were not supplied; WorldSARTiling will be skipped for this explicit pipeline run.")
-    return warnings
-
-
 def run(args) -> int:
     if args.list_pipelines:
         for name, spec in sorted(_builtin_pipelines().items()):
@@ -135,7 +95,6 @@ def run(args) -> int:
     if not args.output_dir:
         raise ValueError("--output is required unless --list is used.")
     params = parse_params(args.params)
-    warnings = _pipeline_warnings(args, params)
     result = run_pipeline_target(
         args.pipeline,
         input_path=args.input_path,
@@ -150,18 +109,36 @@ def run(args) -> int:
         gpt_cache_size=args.gpt_cache_size,
         snap_userdir=args.snap_userdir,
         product_wkt=args.product_wkt,
-        grid_path=args.grid_path,
         grid_registry=args.grid_registry,
         sequence_plan=args.sequence_plan,
         cuts_outdir=args.cuts_outdir,
         tile_writer=args.tile_writer,
         keep_intermediate=args.keep_intermediate,
     )
+    run_dir = Path(args.output_dir)
+    record = {
+        "pipeline": args.pipeline,
+        "parameters": params,
+        "gpt": {
+            "memory": args.gpt_memory,
+            "cache_size": args.gpt_cache_size,
+            "parallelism": args.gpt_parallelism,
+            "timeout_seconds": args.gpt_timeout,
+        },
+        "tile_writer": args.tile_writer,
+        "keep_intermediate": args.keep_intermediate,
+    }
+    if os.environ.get("SNAP_VERSION"):
+        record["snap_version"] = os.environ["SNAP_VERSION"]
+    run_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=run_dir, delete=False,
+    ) as stage:
+        json.dump(record, stage, sort_keys=True, indent=2, default=str)
+        stage.write("\n")
+        temporary = Path(stage.name)
+    temporary.replace(run_dir / "execution.json")
     print(f"Pipeline result: {result}")
-    if warnings:
-        print("Pipeline warnings:")
-        for warning in warnings:
-            print(f"WARNING: {warning}")
     return 0
 
 

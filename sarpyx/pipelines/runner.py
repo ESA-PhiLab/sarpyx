@@ -83,7 +83,6 @@ def run_pipeline_target(
     gpt_cache_size="8G",
     snap_userdir=None,
     product_wkt=None,
-    grid_path=None,
     grid_registry=None,
     sequence_plan=None,
     cuts_outdir=None,
@@ -91,17 +90,11 @@ def run_pipeline_target(
     keep_intermediate=True,
 ):
     spec = load_pipeline(target)
-    if grid_path is not None:
-        raise ValueError(
-            "--grid-path is retired for processing. Use automatic preparation "
-            "with --grid-registry to generate a task plan, then process with "
-            "--sequence-plan. --grid-registry is not a processing argument."
-        )
     grid_path = grid_registry
     params = dict(params or {})
     official_cells = None
     if sequence_plan is not None:
-        from sarpyx.utils.timeseries_grid import read_plan_grid
+        from sarpyx.utils.timeseries_grid import read_plan_grid, select_acquisition_tasks
 
         sequence_plan = Path(sequence_plan).expanduser().resolve(strict=True)
         plan_payload, official_cells = read_plan_grid(sequence_plan)
@@ -113,6 +106,23 @@ def run_pipeline_target(
             raise ValueError(
                 "timeseries_grid_resolution conflicts with the frozen sequence plan"
             )
+        if spec.input_kind == "single":
+            if input_path is None:
+                raise ValueError(f"Pipeline {spec.name!r} requires --input.")
+            input_path = Path(input_path).expanduser()
+            if not input_path.exists():
+                raise FileNotFoundError(f"Input product does not exist: {input_path}")
+            requested_swath = params.get("sentinel_swath")
+            tasks = select_acquisition_tasks(plan_payload, input_path, requested_swath)
+            selected_cells = {plan["cell_id"] for plan in tasks}
+            official_cells = {
+                cell: grid for cell, grid in official_cells.items()
+                if cell in selected_cells
+            }
+            if not official_cells:
+                raise ValueError(
+                    f"Frozen plan has no official grids for acquisition {selected_id!r}"
+                )
         params["timeseries_grid_resolution"] = 10.0
         params["official_cells"] = official_cells
     elif (spec.product_mode or "").startswith("S1") and (

@@ -12,7 +12,7 @@ import pyproj
 from sarpyx.snapflow.dimap import get_data_dir_from_dim
 from sarpyx.snapflow.radar_coverage import SUPPORT_BAND, classify_support_window
 from sarpyx.snapflow.tile_writers import PreWriteHook, TilePayload, tile_output_path, write_tile_payloads
-from sarpyx.utils.worldsar_h5 import resolve_expected_band_names_from_dim_product
+from sarpyx.utils.worldsar_tiles import resolve_expected_band_names_from_dim_product
 
 
 def _read_geotransform(dim_path: Path) -> tuple:
@@ -71,18 +71,6 @@ def _feature_with_coords(template: dict, lon: float, lat: float) -> dict:
     feature = copy.deepcopy(template)
     feature["geometry"]["coordinates"] = [lon, lat]
     return feature
-
-
-def _official_grid_from_rectangle(rectangle):
-    from sarpyx.utils.timeseries_grid import grid_from_plan_record
-
-    try:
-        record = rectangle["BL"]["properties"]["_official_grid"]
-    except (KeyError, TypeError) as error:
-        raise ValueError(
-            "Tile rectangle is missing its frozen official Major TOM grid record"
-        ) from error
-    return grid_from_plan_record(record)
 
 
 def _utm_bbox_to_pixel_region(utm_bbox: tuple, geotransform: tuple, *, strict=True) -> str:
@@ -251,13 +239,13 @@ def _read_tile_payload_chunk(data_dir: Path, band_names: list[str], band_metadat
     return payloads
 
 
-def _write_h5_subsets_from_dim_rectangles(dim_path: Path, rectangles: list[dict], cuts_dir: Path) -> set[Path]:
-    return _write_tile_subsets_from_dim_rectangles(dim_path, rectangles, cuts_dir, tile_writer="h5")
+def _write_h5_subsets_from_dim_rectangles(dim_path: Path, cells, cuts_dir: Path) -> set[Path]:
+    return _write_tile_subsets_from_dim_rectangles(dim_path, cells, cuts_dir, tile_writer="h5")
 
 
 def _write_tile_subsets_from_dim_rectangles(
     dim_path: Path,
-    rectangles: list[dict],
+    cells,
     cuts_dir: Path,
     tile_writer: str = "h5",
     pre_write_hook: PreWriteHook | None = None,
@@ -266,9 +254,8 @@ def _write_tile_subsets_from_dim_rectangles(
     source_crs = pyproj.CRS.from_wkt(_read_crs_wkt(dim_path))
     raster_size = _read_raster_size(dim_path)
     subsets = []
-    for rect in rectangles:
-        tile_name = rect["BL"]["properties"]["name"]
-        grid = _official_grid_from_rectangle(rect)
+    for grid in cells:
+        tile_name = grid.grid_cell
         if source_crs != grid.crs:
             raise ValueError(f"Source raster CRS differs from official cell {grid.grid_cell}")
         region = _utm_bbox_to_pixel_region(grid.bounds, geotransform, strict=True)

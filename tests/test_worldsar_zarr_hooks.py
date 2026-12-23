@@ -6,11 +6,13 @@ import numpy as np
 import pyproj
 import pytest
 import zarr
+from shapely.geometry import box
 
 from sarpyx.hooks.worldsar import make_worldsar_zarr_tile_hook, validate_worldsar_zarr_tile, validate_worldsar_zarr_tile_group
 from sarpyx.snapflow.raster_quality import summarize_zarr_raster_quality
 from sarpyx.snapflow.tile_writers import TilePayload, write_tile_payloads
 from sarpyx.snapflow.tiling import _cut_single_tile, _validate_tile_result
+from sarpyx.utils.timeseries_grid import OfficialCellGrid
 
 
 def test_worldsar_zarr_hook_writes_minimal_metadata_and_128_chunks(tmp_path: Path) -> None:
@@ -84,22 +86,19 @@ def test_zarr_writer_promotes_stage_only_after_success(monkeypatch: pytest.Monke
     assert list(tmp_path.glob(".tile-a.tmp-*.zarr")) == []
 
 
-def test_cut_single_tc_tile_to_zarr_from_dimap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from sarpyx.snapflow import tiling as tiling_mod
-
+def test_cut_single_tc_tile_to_zarr_from_dimap(tmp_path: Path) -> None:
     dim_path = _write_synthetic_tc_dimap(tmp_path / "TC.dim")
     cuts_dir = tmp_path / "tiles" / "S1_TEST.SAFE"
-    rect = {
-        "BL": {
-            "type": "Feature",
-            "properties": {"name": "tile-tc", "epsg": "EPSG:32633"},
-            "geometry": {"type": "Point", "coordinates": [15.0, 0.0]},
-        }
-    }
+    grid = OfficialCellGrid.from_record({
+        "grid_cell": "tile-tc",
+        "utm_crs": "EPSG:32633",
+        "utm_footprint": box(500000, 0, 501280, 1280),
+        "geotransform": [500000, 10, 0, 1280, 0, -10],
+    })
     hook = make_worldsar_zarr_tile_hook("S1_TEST.SAFE", product_mode="S1STRIP")
 
     result = _cut_single_tile(
-        rect,
+        grid,
         dim_path,
         cuts_dir,
         "S1STRIP",
@@ -110,9 +109,9 @@ def test_cut_single_tc_tile_to_zarr_from_dimap(tmp_path: Path, monkeypatch: pyte
         pre_write_hook=hook,
     )
 
-    assert result["status"] == "failed"
-    assert "missing its frozen official major tom grid record" in result["reason"].lower()
-    assert not (cuts_dir / "tile-tc.zarr").exists()
+    assert result["status"] == "success"
+    assert result["tile"] == "tile-tc"
+    assert (cuts_dir / "tile-tc.zarr").exists()
 
 
 def test_validate_worldsar_zarr_tile_accepts_declared_250_chunks(tmp_path: Path) -> None:

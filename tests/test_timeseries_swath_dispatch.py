@@ -151,9 +151,8 @@ def test_acquisition_swath_is_forwarded_to_local_and_pbs_worker_paths():
     root = Path(__file__).resolve().parents[2]
     dispatch = (root / "scripts" / "worldsar_process_timeseries.sh").read_text()
     worker = (root / "scripts" / "worldsar_process_timeseries_pair.sh").read_text()
-    assert 'ACQUISITION_SWATH="${ACQUISITION_SWATH:-all}"' in dispatch
-    assert "ACQUISITION_SWATH; do" in dispatch
-    assert 'if [[ "$ACQUISITION_SWATH" != "all" ]]; then' in worker
-    assert 'acquisition_params+=" sentinel_swath=$ACQUISITION_SWATH"' in worker
+    assert 'ACQUISITION_SWATH="${ACQUISITION_SWATH:-$INSAR_SUBSWATH}"' in dispatch
+    assert "ACQUISITION_PRODUCT ACQUISITION_SWATH" in dispatch
+    assert 'pipeline_args+=(--param "sentinel_swath=$ACQUISITION_SWATH")' in worker
     assert "_timeseries_pair_swaths_intersecting_grid(" in worker
     assert "No Sentinel-1 swath covers a common requested grid cell" in worker

@@ -115,7 +115,7 @@ def run_split_terrain_correction(
 
         def run(branch, params, budget):
             op = create_operator(source, stage / branch, "BEAM-DIMAP", **budget)
-            result = op.TerrainCorrection(output_name=output_name, **params)
+            result = op.terrain_correction(output_name=output_name, **params)
             if not result or not Path(result).is_file():
                 raise RuntimeError(f"{branch} Terrain Correction failed: {op.last_error_summary()}")
             return Path(result)

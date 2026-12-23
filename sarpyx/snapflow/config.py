@@ -95,12 +95,6 @@ def apply_runtime_overrides(args) -> None:
             GPT_PATH = resolve_gpt_path()
         except FileNotFoundError:
             GPT_PATH = _env("gpt_path", "GPT_PATH")
-    if getattr(args, "grid_path", None):
-        raise ValueError(
-            "--grid-path is retired for processing. Use --grid-registry during "
-            "automatic task preparation, then pass the generated task plan with "
-            "--sequence-plan."
-        )
     if getattr(args, "grid_registry", None):
         GRID_REGISTRY_PATH = args.grid_registry
     if args.db_dir:

@@ -1,3 +1,5 @@
+"""WorldSAR tile conversion, validation, and reports for HDF5 and Zarr."""
+
 from __future__ import annotations
 
 import shutil
@@ -606,14 +608,15 @@ def extract_tile_geometry_from_abstract_metadata(abstract_metadata: Mapping[str,
     }
 
 
-def normalize_expected_tile_geometries(rectangles: list[dict[str, Any]] | None) -> dict[str, list[tuple[float, float]]]:
+def normalize_expected_tile_geometries(cells) -> dict[str, list[tuple[float, float]]]:
     normalized: dict[str, list[tuple[float, float]]] = {}
-    for rectangle in rectangles or []:
-        tile_name = rectangle['BL']['properties']['name']
-        polygon_coords = [
-            tuple(float(value) for value in rectangle[corner]['geometry']['coordinates'])
-            for corner in ('TL', 'TR', 'BR', 'BL')
-        ]
+    for cell in cells or []:
+        tile_name = cell.grid_cell
+        footprint = cell.geographic_footprint
+        if footprint is None or footprint.geom_type != "Polygon":
+            raise ValueError(f"Official cell {tile_name} has no displayable geographic polygon")
+        polygon_coords = [tuple(float(value) for value in point)
+                          for point in footprint.exterior.coords]
         if polygon_coords[0] != polygon_coords[-1]:
             polygon_coords.append(polygon_coords[0])
         normalized[tile_name] = polygon_coords
@@ -1271,69 +1274,6 @@ def _write_table(
         cell.set_linewidth(0.8)
 
 
-def _write_summary_page(pdf, product_name: str, validation_groups: list[dict[str, Any]]) -> None:
-    import matplotlib.pyplot as plt
-
-    from datetime import datetime as _datetime, timezone as _timezone
-
-    summary_rows = build_validation_group_summary_rows(validation_groups)
-    headline_counts = build_validation_headline_counts(validation_groups)
-
-    fig = plt.figure(figsize=(11.69, 8.27))
-    fig.suptitle('WorldSAR H5 Validation Report', x=0.03, y=0.98, ha='left', fontsize=16, fontweight='bold')
-    fig.text(0.03, 0.94, f'Product: {product_name}', ha='left', fontsize=11)
-    fig.text(0.03, 0.91, f'Timestamp (UTC): {_datetime.now(_timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}', ha='left', fontsize=10)
-
-    headline_labels = (
-        ('Candidate', headline_counts['candidate_tiles']),
-        ('Expected', headline_counts['expected_tiles']),
-        ('Actual', headline_counts['actual_tiles']),
-        ('Passed', headline_counts['passed_tiles']),
-        ('Failed', headline_counts['failed_tiles']),
-        ('Partial', headline_counts['partial_tiles']),
-        ('Skipped', headline_counts['skipped_tiles']),
-        ('Missing', headline_counts['missing_tiles']),
-        ('Extra', headline_counts['extra_tiles']),
-    )
-    x_positions = np.linspace(0.06, 0.94, num=len(headline_labels))
-    for x_pos, (label, value) in zip(x_positions, headline_labels, strict=False):
-        fig.text(x_pos, 0.83, label, ha='center', va='bottom', fontsize=10, color='#495057')
-        fig.text(x_pos, 0.79, str(value), ha='center', va='top', fontsize=17, fontweight='bold')
-
-    fig.text(0.03, 0.73, 'Group Summary', ha='left', fontsize=12, fontweight='bold')
-    summary_ax = fig.add_axes([0.03, 0.14, 0.94, 0.56])
-    _write_table(
-        summary_ax,
-        ['Group', 'Candidate', 'Expected', 'Actual', 'Passed', 'Failed', 'Partial', 'Skipped', 'Missing', 'Extra', 'Status'],
-        [
-            [
-                row['group'],
-                str(row['candidate']),
-                str(row['expected']),
-                str(row['actual']),
-                str(row['passed']),
-                str(row['failed']),
-                str(row['partial']),
-                str(row['skipped']),
-                str(row['missing']),
-                str(row['extra']),
-                row['overall_status'],
-            ]
-            for row in summary_rows
-        ] or [['-', '0', '0', '0', '0', '0', '0', '0', '0', '0', 'PASS']],
-        font_size=9,
-        scale_y=1.6,
-    )
-    fig.text(
-        0.03,
-        0.06,
-        'Sections: executive summary, geographic coverage map, validation dashboards, failures-only appendix.',
-        ha='left',
-        fontsize=9,
-        color='#495057',
-    )
-    pdf.savefig(fig)
-    plt.close(fig)
 
 
 def _plot_polygon_items(ax, items: list[dict[str, Any]], *, edgecolor: str, facecolor: str = 'none', linewidth: float = 1.2, linestyle: str = '-', alpha: float = 1.0, hatch: str | None = None) -> None:
@@ -1355,209 +1295,8 @@ def _plot_polygon_items(ax, items: list[dict[str, Any]], *, edgecolor: str, face
         )
 
 
-def _write_map_page(pdf, product_name: str, validation_groups: list[dict[str, Any]]) -> None:
-    import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
-    from matplotlib.patches import Patch
-
-    layers = build_validation_map_layers(validation_groups)
-
-    fig = plt.figure(figsize=(11.69, 8.27))
-    fig.suptitle('Coverage Map', x=0.03, y=0.98, ha='left', fontsize=16, fontweight='bold')
-    fig.text(0.03, 0.94, f'Product: {product_name}', ha='left', fontsize=11)
-
-    map_ax = fig.add_axes([0.06, 0.12, 0.66, 0.76])
-    info_ax = fig.add_axes([0.76, 0.12, 0.20, 0.76])
-    info_ax.axis('off')
-
-    _plot_polygon_items(map_ax, layers['candidate_polygons'], edgecolor='#CBD5E1', facecolor='#F8FAFC', linewidth=0.7, alpha=0.70)
-    _plot_polygon_items(map_ax, layers['expected_polygons'], edgecolor='#64748B', linewidth=0.8)
-    _plot_polygon_items(map_ax, layers['partial_polygons'], edgecolor='#D97706', facecolor='#FEF3C7', linewidth=0.9, alpha=0.55, hatch='..')
-    _plot_polygon_items(map_ax, layers['skipped_polygons'], edgecolor='#94A3B8', linewidth=0.8, alpha=0.65, linestyle=':')
-    _plot_polygon_items(map_ax, layers['missing_polygons'], edgecolor='#F59F00', linewidth=1.3, hatch='////')
-    _plot_polygon_items(map_ax, layers['passed_polygons'], edgecolor='#2B8A3E', facecolor='#D3F9D8', linewidth=1.2, alpha=0.75)
-    _plot_polygon_items(map_ax, layers['failed_polygons'], edgecolor='#C92A2A', facecolor='#FFE3E3', linewidth=1.2, alpha=0.8)
-    _plot_polygon_items(map_ax, layers['extra_polygons'], edgecolor='#862E9C', facecolor='#F3D9FA', linewidth=1.2, alpha=0.8)
-    _plot_polygon_items(map_ax, layers['swath_source_outlines'], edgecolor='#6C757D', linewidth=1.0, linestyle='--')
-    _plot_polygon_items(map_ax, layers['report_source_outlines'], edgecolor='#000000', linewidth=1.4)
-
-    if layers['passed_points']:
-        map_ax.scatter(
-            [point['coords'][0] for point in layers['passed_points']],
-            [point['coords'][1] for point in layers['passed_points']],
-            color='#2B8A3E',
-            s=18,
-            marker='o',
-            label='passed centre',
-            zorder=5,
-        )
-    if layers['failed_points']:
-        map_ax.scatter(
-            [point['coords'][0] for point in layers['failed_points']],
-            [point['coords'][1] for point in layers['failed_points']],
-            color='#C92A2A',
-            s=22,
-            marker='x',
-            label='failed centre',
-            zorder=5,
-        )
-    if layers['extra_points']:
-        map_ax.scatter(
-            [point['coords'][0] for point in layers['extra_points']],
-            [point['coords'][1] for point in layers['extra_points']],
-            color='#862E9C',
-            s=20,
-            marker='D',
-            label='extra centre',
-            zorder=5,
-        )
-
-    all_coords: list[tuple[float, float]] = []
-    for layer_name in ('report_source_outlines', 'swath_source_outlines', 'candidate_polygons', 'expected_polygons', 'partial_polygons', 'skipped_polygons', 'missing_polygons', 'passed_polygons', 'failed_polygons', 'extra_polygons'):
-        for item in layers[layer_name]:
-            all_coords.extend(item['coords'])
-    for layer_name in ('passed_points', 'failed_points', 'extra_points'):
-        all_coords.extend(point['coords'] for point in layers[layer_name])
-
-    if all_coords:
-        xs = [coord[0] for coord in all_coords]
-        ys = [coord[1] for coord in all_coords]
-        x_margin = max((max(xs) - min(xs)) * 0.05, 0.01)
-        y_margin = max((max(ys) - min(ys)) * 0.05, 0.01)
-        map_ax.set_xlim(min(xs) - x_margin, max(xs) + x_margin)
-        map_ax.set_ylim(min(ys) - y_margin, max(ys) + y_margin)
-    else:
-        map_ax.text(0.5, 0.5, 'No geographic geometry available for this report.', ha='center', va='center', transform=map_ax.transAxes)
-
-    map_ax.set_xlabel('Longitude')
-    map_ax.set_ylabel('Latitude')
-    map_ax.set_aspect('equal', adjustable='box')
-    map_ax.grid(True, linewidth=0.4, alpha=0.3)
-
-    legend_handles = [
-        Patch(facecolor='none', edgecolor='#000000', linewidth=1.4, label='product footprint'),
-        Patch(facecolor='#F8FAFC', edgecolor='#CBD5E1', linewidth=0.8, label='candidate cells'),
-        Patch(facecolor='none', edgecolor='#64748B', linewidth=0.8, label='expected deliverables'),
-        Patch(facecolor='#FEF3C7', edgecolor='#D97706', linewidth=0.9, hatch='..', label='partial edge tiles'),
-        Patch(facecolor='none', edgecolor='#94A3B8', linewidth=0.8, label='outside-bounds skips'),
-        Patch(facecolor='#D3F9D8', edgecolor='#2B8A3E', linewidth=1.2, label='passed tiles'),
-        Patch(facecolor='#FFE3E3', edgecolor='#C92A2A', linewidth=1.2, label='failed tiles'),
-        Patch(facecolor='none', edgecolor='#F59F00', linewidth=1.3, hatch='////', label='missing tiles'),
-        Patch(facecolor='#F3D9FA', edgecolor='#862E9C', linewidth=1.2, label='extra tiles'),
-    ]
-    if len(validation_groups) > 1:
-        legend_handles.insert(1, Line2D([0], [0], color='#6C757D', linestyle='--', linewidth=1.0, label='swath footprint'))
-    if layers['passed_points'] or layers['failed_points'] or layers['extra_points']:
-        legend_handles.append(Line2D([0], [0], color='#495057', marker='o', linestyle='None', label='centre-only tile'))
-
-    info_ax.legend(handles=legend_handles, loc='upper left', frameon=False, fontsize=9)
-    counts = layers['counts']
-    info_ax.text(
-        0.0,
-        0.46,
-        '\n'.join([
-            'Counts',
-            f"Candidate: {counts['candidate']}",
-            f"Expected: {counts['expected']}",
-            f"Passed: {counts['passed']}",
-            f"Failed: {counts['failed']}",
-            f"Partial: {counts['partial']}",
-            f"Skipped: {counts['skipped']}",
-            f"Missing: {counts['missing']}",
-            f"Extra: {counts['extra']}",
-        ]),
-        ha='left',
-        va='top',
-        fontsize=10,
-    )
-
-    notes = []
-    if layers['tiles_with_center_only_count']:
-        notes.append(f"Centre-only tiles: {layers['tiles_with_center_only_count']}")
-    if layers['tiles_without_geometry_count']:
-        notes.append(f"Tiles without geometry: {layers['tiles_without_geometry_count']}")
-    if notes:
-        info_ax.text(0.0, 0.18, '\n'.join(notes), ha='left', va='top', fontsize=9, color='#495057')
-
-    pdf.savefig(fig)
-    plt.close(fig)
 
 
-def _write_dashboard_pages(pdf, validation_groups: list[dict[str, Any]]) -> None:
-    import matplotlib.pyplot as plt
-
-    for group in validation_groups:
-        inventory = build_validation_inventory_summary(group)
-        dashboard_rows = build_validation_dashboard_rows(group)
-        summary_rows = build_validation_group_summary_rows([group])
-        summary_row = summary_rows[0]
-
-        fig = plt.figure(figsize=(11.69, 8.27))
-        fig.suptitle(f"Validation Dashboard: {_group_label(group)}", x=0.03, y=0.98, ha='left', fontsize=16, fontweight='bold')
-        fig.text(
-            0.03,
-            0.94,
-            f"Intermediate: {group.get('intermediate_product', '-')} | Cuts: {group.get('cuts_dir', '-')}",
-            ha='left',
-            fontsize=9,
-        )
-        if group.get('cut_report_path'):
-            fig.text(0.03, 0.91, f"Cut report: {group['cut_report_path']}", ha='left', fontsize=9)
-
-        fig.text(0.03, 0.86, 'Inventory', ha='left', fontsize=12, fontweight='bold')
-        inventory_ax = fig.add_axes([0.03, 0.59, 0.42, 0.22])
-        _write_table(
-            inventory_ax,
-            ['Metric', 'Count'],
-            [
-                ['Expected bands', str(inventory['expected_bands'])],
-                ['Expected non-band rasters', str(inventory['expected_non_band_rasters'])],
-                ['Expected metadata paths', str(inventory['expected_metadata_paths'])],
-                ['Expected metadata attrs', str(inventory['expected_metadata_attrs'])],
-            ],
-            font_size=9,
-            scale_y=1.6,
-        )
-
-        fig.text(0.52, 0.86, 'Tile Status', ha='left', fontsize=12, fontweight='bold')
-        status_ax = fig.add_axes([0.52, 0.59, 0.45, 0.22])
-        _write_table(
-            status_ax,
-            ['Expected', 'Actual', 'Passed', 'Failed', 'Partial', 'Skipped', 'Missing', 'Extra', 'Status'],
-            [[
-                str(summary_row['expected']),
-                str(summary_row['actual']),
-                str(summary_row['passed']),
-                str(summary_row['failed']),
-                str(summary_row['partial']),
-                str(summary_row['skipped']),
-                str(summary_row['missing']),
-                str(summary_row['extra']),
-                summary_row['overall_status'],
-            ]],
-            font_size=9,
-            scale_y=1.8,
-        )
-
-        fig.text(0.03, 0.49, 'Checklist', ha='left', fontsize=12, fontweight='bold')
-        checklist_ax = fig.add_axes([0.03, 0.11, 0.94, 0.33])
-        _write_table(
-            checklist_ax,
-            ['Check', 'Pass', 'Fail', 'Pass %'],
-            [
-                [
-                    row['check'],
-                    str(row['passed']),
-                    str(row['failed']),
-                    f"{row['pass_pct']:.1f}",
-                ]
-                for row in dashboard_rows
-            ] or [['overall', '0', '0', '100.0']],
-            font_size=9,
-            scale_y=1.55,
-        )
-        pdf.savefig(fig)
-        plt.close(fig)
 
 
 def _format_failure_block(block: Mapping[str, Any]) -> list[str]:
@@ -1569,23 +1308,6 @@ def _format_failure_block(block: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def _write_failure_appendix(pdf, validation_groups: list[dict[str, Any]]) -> None:
-    import matplotlib.pyplot as plt
-
-    appendix_rows = build_failure_appendix_rows(validation_groups)
-    if not appendix_rows:
-        appendix_rows = [{'tile': '-', 'group': 'all', 'swath': None, 'issues': ['No failing tiles.']}]
-
-    failure_lines: list[str] = []
-    for block in appendix_rows:
-        failure_lines.extend(_format_failure_block(block))
-
-    for index, page_lines in enumerate(_chunked(failure_lines, 34), start=1):
-        fig = plt.figure(figsize=(11.69, 8.27))
-        fig.suptitle(f'Failures Appendix (page {index})', x=0.03, y=0.98, ha='left', fontsize=16, fontweight='bold')
-        fig.text(0.03, 0.93, '\n'.join(page_lines), va='top', ha='left', fontsize=9, family='monospace')
-        pdf.savefig(fig)
-        plt.close(fig)
 
 
 def _group_pre_tc_wkt(group: Mapping[str, Any]) -> str | None:
@@ -2550,126 +2272,6 @@ def _write_footprint_page_compact(pdf, product_name: str, validation_groups: lis
     plt.close(fig)
 
 
-def _write_dashboard_page_compact(pdf, product_name: str, validation_groups: list[dict[str, Any]]) -> None:
-    import matplotlib.pyplot as plt
-
-    counts = build_validation_headline_counts(validation_groups)
-    aggregate_rows = build_aggregate_dashboard_rows(validation_groups)
-    summary_rows = build_validation_group_summary_rows(validation_groups)
-    issue_lines = _build_issue_summary_lines(validation_groups)
-    inventory = build_validation_inventory_summary(validation_groups[0]) if validation_groups else {
-        'expected_bands': 0,
-        'expected_non_band_rasters': 0,
-        'expected_metadata_paths': 0,
-        'expected_metadata_attrs': 0,
-    }
-    metadata_snapshot = build_report_metadata_snapshot(validation_groups)
-
-    fig = plt.figure(figsize=(11.69, 8.27))
-    _add_page_chrome(fig, 'Validation Dashboard', f'{product_name} | Quality, schema, and issue summary', 3, 3)
-
-    status_panel_ax, status_ax = _make_panel(
-        fig,
-        [0.05, 0.58, 0.40, 0.24],
-        'Tile status counts',
-        'Materialized outputs and residual issue buckets',
-        [0.08, 0.18, 0.89, 0.62],
-    )
-    status_labels = ['Passed', 'Failed', 'Partial', 'Skipped', 'Missing', 'Extra']
-    status_values = [
-        counts['passed_tiles'],
-        counts['failed_tiles'],
-        counts['partial_tiles'],
-        counts['skipped_tiles'],
-        counts['missing_tiles'],
-        counts['extra_tiles'],
-    ]
-    status_colors = ['#16A34A', '#DC2626', '#D97706', '#94A3B8', '#F59E0B', '#7C3AED']
-    x_pos = np.arange(len(status_labels))
-    bars = status_ax.bar(x_pos, status_values, color=status_colors, width=0.62)
-    status_ax.set_xticks(x_pos, labels=status_labels)
-    status_ax.set_ylabel('Tiles', fontsize=8.5, color='#475569')
-    status_ax.tick_params(labelsize=8.5, colors='#334155')
-    status_ax.set_ylim(0, max(status_values + [1]) * 1.18)
-    for bar, value in zip(bars, status_values, strict=False):
-        status_ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + max(max(status_values), 1) * 0.03, str(value), ha='center', va='bottom', fontsize=8.5, color='#0F172A')
-
-    check_panel_ax, check_ax = _make_panel(
-        fig,
-        [0.52, 0.58, 0.43, 0.24],
-        'Checklist pass rates',
-        'Per-check validation quality across all produced tiles',
-        [0.22, 0.18, 0.75, 0.62],
-    )
-    checks = [row['check'] for row in aggregate_rows]
-    pass_pct = [row['pass_pct'] for row in aggregate_rows]
-    y_pos = np.arange(len(checks))
-    colors = ['#16A34A' if value >= 99.9 else '#F59E0B' if value >= 80 else '#DC2626' for value in pass_pct]
-    check_ax.barh(y_pos, pass_pct, color=colors, height=0.55)
-    check_ax.set_yticks(y_pos, labels=checks)
-    check_ax.invert_yaxis()
-    check_ax.set_xlim(0, 104)
-    check_ax.set_xlabel('Pass rate (%)', fontsize=8.5, color='#475569')
-    for index, row in enumerate(aggregate_rows):
-        total = row['passed'] + row['failed']
-        check_ax.text(min(row['pass_pct'] + 0.8, 101.5), index, f"{row['passed']}/{total}", va='center', fontsize=8.2, color='#334155')
-
-    inventory_panel_ax, inventory_ax = _make_panel(
-        fig,
-        [0.06, 0.29, 0.26, 0.20],
-        'Expected schema',
-        'Per-tile structural expectations',
-        [0.12, 0.18, 0.84, 0.60],
-    )
-    inv_labels = ['Bands', 'Rasters', 'Meta paths', 'Meta attrs']
-    inv_values = [
-        inventory['expected_bands'],
-        inventory['expected_non_band_rasters'],
-        inventory['expected_metadata_paths'],
-        inventory['expected_metadata_attrs'],
-    ]
-    inv_y = np.arange(len(inv_labels))
-    inventory_ax.barh(inv_y, inv_values, color=['#0F766E', '#0284C7', '#6366F1', '#7C3AED'], height=0.55)
-    inventory_ax.set_yticks(inv_y, labels=inv_labels)
-    inventory_ax.invert_yaxis()
-    inventory_ax.tick_params(labelsize=8.2, colors='#334155')
-    inventory_ax.set_xlabel('Count', fontsize=8.5, color='#475569')
-    inventory_ax.set_xlim(0, max(inv_values + [1]) * 1.10)
-    for index, value in enumerate(inv_values):
-        inventory_ax.text(value + max(max(inv_values), 1) * 0.03, index, str(value), va='center', fontsize=8.2, color='#334155')
-
-    metadata_items = [(label, _trim_text(value, 26)) for label, value in metadata_snapshot[:6]]
-    _add_metadata_box(fig, [0.34, 0.29, 0.27, 0.20], 'Metadata Detail', metadata_items, facecolor='#FFFFFF')
-
-    summary_panel_ax, summary_ax = _make_panel(
-        fig,
-        [0.65, 0.29, 0.30, 0.20],
-        'Group scorecard',
-        'Per-group delivery status',
-        [0.04, 0.24, 0.92, 0.46],
-    )
-    _write_table(
-        summary_ax,
-        ['Group', 'Expected', 'Actual', 'Passed', 'Partial', 'Status'],
-        [
-            [
-                row['group'],
-                str(row['expected']),
-                str(row['actual']),
-                str(row['passed']),
-                str(row['partial']),
-                row['overall_status'],
-            ]
-            for row in summary_rows
-        ] or [['-', '0', '0', '0', '0', 'PASS']],
-        font_size=8.8,
-        scale_y=1.45,
-    )
-
-    _add_note_box(fig, [0.05, 0.06, 0.90, 0.16], 'Issue Summary', issue_lines, facecolor='#FFFFFF')
-
-    pdf.savefig(fig)
-    plt.close(fig)
 
 
 def write_h5_validation_report_pdf(report_path: Path | str, product_name: str, validation_groups: list[dict[str, Any]]) -> Path:

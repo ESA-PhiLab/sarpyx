@@ -38,7 +38,7 @@ def test_split_correction_uses_same_radar_source_and_materializes_bands(tmp_path
         def tc(output_name, **params):
             seen[outdir.name] = product, fmt, budget, params
             return _dim(outdir, output_name, params["source_bands"])
-        return SimpleNamespace(TerrainCorrection=tc)
+        return SimpleNamespace(terrain_correction=tc)
 
     bands = ["i_IW2_VV", "q_IW2_VV", "Alpha", "Entropy", "Anisotropy"]
     output = terrain.run_split_terrain_correction(

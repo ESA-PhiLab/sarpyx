@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import importlib.util
-import hashlib
 import sqlite3
 import json
 import os
@@ -30,21 +29,35 @@ from sarpyx.utils.timeseries_metadata import (
     product_id,
 )
 from sarpyx.utils.timeseries_membership import (
-    MembershipIndex, pair_graph, plan_sequence, plan_source_sequences,
-    plan_products_from_source, update_dataset_index,
+    pair_graph, plan_products_from_source, plan_sequence, plan_source_sequences,
+    update_dataset_index,
 )
 from sarpyx.utils.timeseries_integrity import (
     dataset_lock, verify_checksums, write_checksums,
 )
-from sarpyx.utils.timeseries_publication import PublicationOptions, publish
+from sarpyx.utils.timeseries_publication import (
+    PublicationOptions, _set_track_coordinate, publish,
+)
 from sarpyx.utils.timeseries_grid import OfficialCellGrid
 from sarpyx.utils.timeseries_shared import (
     allocate_sequence, allocate_terrain, create_shared_store, publish_slot,
     publish_terrain,
     consolidate_store, register_optional_array, write_optional_slot,
 )
-from sarpyx.utils.timeseries_publication import publish_shared_tile
 from sarpyx.snapflow.raster import _utm_bbox_to_pixel_region
+
+
+def test_rejected_track_conflict_does_not_overwrite_existing_coordinate():
+    coordinates = np.array([["ASCENDING_R123"]], dtype="U32")
+    with unittest.TestCase().assertRaisesRegex(ValueError, "conflicts"):
+        _set_track_coordinate(coordinates, 0, 0, "ASCENDING_R124")
+    assert coordinates[0, 0] == "ASCENDING_R123"
+
+
+def test_track_coordinate_is_set_only_when_empty():
+    coordinates = np.array([[""]], dtype="U32")
+    _set_track_coordinate(coordinates, 0, 0, "ASCENDING_R123")
+    assert coordinates[0, 0] == "ASCENDING_R123"
 
 REFERENCE = "S1A_IW_SLC__1SDV_20200101T000000_20200101T000025_000001"
 SECONDARY = "S1A_IW_SLC__1SDV_20200113T000000_20200113T000025_000002"
@@ -92,13 +105,13 @@ def native(path, pair=False, offset=0):
         values = {
             "i_ifg_VV_01Jan2020_13Jan2020": values["i_VV"],
             "q_ifg_VV_01Jan2020_13Jan2020": values["q_VV"],
-            "coh_VV_01Jan2020_13Jan2020": np.zeros((3, 4), dtype=np.float32),
+            "coh_VV_01Jan2020_13Jan2020": np.full((3, 4), 0.6, dtype=np.float32),
             "Phase_ifg_VV_01Jan2020_13Jan2020": np.ones((3, 4), dtype=np.float32),
             # Even if a source operator propagates these, never publish them.
             "i_VV": values["i_VV"], "elevation": values["elevation"],
         }
     for name, value in values.items():
-        bands.create_array(name, data=value)
+        bands.create_array(name, data=value, config={"write_empty_chunks": True})
     return root
 
 
@@ -119,10 +132,6 @@ GRID_PROVENANCE = {
     "artifact": "global/MT_grid_10km_global_pixel_10m.parquet",
     "sha256": "38469aad684afd5fe94a2611625d7882545f670f7541b0f9130aa02afbeacb02",
     "license": "CC-BY-SA-4.0",
-    "registry_uri": "file:///fixture/major-tom/registry.sqlite",
-    "registry_sha256": "a" * 64,
-    "registry_bytes": 123,
-    "registry_manifest_uri": "file:///fixture/major-tom/manifest.json",
 }
 
 
@@ -141,17 +150,6 @@ def offline_snap_probe():
     }
 
 
-def store_grid_records(*grids):
-    return {
-        grid.grid_cell: {
-            key: value for key, value in grid.to_plan_record().items()
-            if key in {"grid_cell", "epsg", "height", "width",
-                       "transform_gdal", "source_identity"}
-        }
-        for grid in grids
-    }
-
-
 def write_fixture_registry(path, *grids):
     from shapely import wkb
 
@@ -162,57 +160,24 @@ def write_fixture_registry(path, *grids):
           grid_cell TEXT PRIMARY KEY, epsg INTEGER NOT NULL,
           width INTEGER NOT NULL, height INTEGER NOT NULL,
           transform TEXT NOT NULL, projected_wkb BLOB NOT NULL,
-          geographic_wkb BLOB, identity TEXT NOT NULL
+          geographic_wkb BLOB
         );
     """)
     connection.executemany("INSERT INTO metadata VALUES(?,?)", [
-        ("registry_schema_version", "2"),
         ("dataset", GRID_PROVENANCE["dataset"]),
         ("revision", GRID_PROVENANCE["revision"]),
         ("artifact", GRID_PROVENANCE["artifact"]),
         ("sha256", GRID_PROVENANCE["sha256"]),
         ("license", "CC-BY-SA-4.0"),
-        ("converter_identity", "prepare-major-tom-grid-v2"),
-        ("record_identity_algorithm", "official-cell-normalized-wkb-sha256-v1"),
-        ("record_count", str(len(grids))),
-        ("shape_distribution", json.dumps({
-            f"{grids[0].height}x{grids[0].width}": len(grids),
-        }, sort_keys=True, separators=(",", ":"))),
-        ("lattice_phase_distribution", json.dumps({
-            "0.000000000,0.000000000": len(grids),
-        }, sort_keys=True, separators=(",", ":"))),
     ])
     for grid in grids:
-        connection.execute("INSERT INTO cells VALUES(?,?,?,?,?,?,?,?)", (
+        connection.execute("INSERT INTO cells VALUES(?,?,?,?,?,?,?)", (
             grid.grid_cell, grid.epsg, grid.width, grid.height,
             json.dumps(grid.transform), wkb.dumps(grid.projected_footprint),
-            None, grid.source_identity,
+            None,
         ))
     connection.commit()
     connection.close()
-    registry_bytes = path.stat().st_size
-    registry_sha256 = hashlib.sha256(path.read_bytes()).hexdigest()
-    manifest_path = path.parent / "manifest.json"
-    attribution_path = path.parent / "ATTRIBUTION.txt"
-    attribution_path.write_text("Fixture: Major TOM CC-BY-SA-4.0\n", encoding="utf-8")
-    manifest_path.write_text(json.dumps({
-        "registry_schema_version": 2,
-        "converter_identity": "prepare-major-tom-grid-v2",
-        "source_dataset": GRID_PROVENANCE["dataset"],
-        "source_revision": GRID_PROVENANCE["revision"],
-        "source_artifact": GRID_PROVENANCE["artifact"],
-        "registry_sha256": registry_sha256,
-        "registry_bytes": registry_bytes,
-        "source_sha256": GRID_PROVENANCE["sha256"],
-        "license": "CC-BY-SA-4.0",
-    }, sort_keys=True), encoding="utf-8")
-    (path.parent / "checksums.sha256").write_text(
-        "\n".join(
-            f"{hashlib.sha256(item.read_bytes()).hexdigest()}  {item.name}"
-            for item in (path, manifest_path, attribution_path)
-        ) + "\n",
-        encoding="ascii",
-    )
 
 
 def snap_topo_names(swath="IW1", dates="19Jan2025_12Feb2025"):
@@ -279,8 +244,7 @@ class TimeseriesTests(unittest.TestCase):
             for i in range(1, 13)
         ]
         plan = plan_sequence(products, series_id="631", modality_id="S1_631",
-                             cell_id="123U_456R", swath="IW1",
-                             grid=fixture_grid().to_plan_record())
+                             cell_id="123U_456R", swath="IW1")
         transform = (10., 0., 500000., 0., -10., 4600000.)
         row = allocate_sequence(acq, pair, plan, epsg=32633, transform=transform)
         self.assertEqual(row, 0)
@@ -326,8 +290,7 @@ class TimeseriesTests(unittest.TestCase):
             for i in range(1, 13)]
         plan = plan_sequence(
             products, series_id="631", modality_id="S1_631",
-            cell_id="123U_456R", swath="IW1",
-            grid=fixture_grid().to_plan_record())
+            cell_id="123U_456R", swath="IW1")
         row = allocate_sequence(
             acq, pairs, plan, epsg=32633,
             transform=(10., 0., 500000., 0., -10., 4600000.))
@@ -350,18 +313,13 @@ class TimeseriesTests(unittest.TestCase):
         from sarpyx.utils.timeseries_publication import _open_or_create
 
         dataset = self.root / "grid-settings"
-        grid = fixture_grid()
-        kwargs = {
-            "grid_provenance": GRID_PROVENANCE,
-            "grid_records": store_grid_records(grid),
-        }
-        _open_or_create(dataset, 3, 4, 10.0, **kwargs)
+        _open_or_create(dataset, 3, 4, 10.0)
         update_dataset_index(dataset, "acquisition", [])
         update_dataset_index(dataset, "pair", [])
         with self.assertRaisesRegex(ValueError, "grid settings"):
-            _open_or_create(dataset, 3, 4, 20.0, **kwargs)
+            _open_or_create(dataset, 3, 4, 20.0)
         with self.assertRaisesRegex(ValueError, "grid settings"):
-            _open_or_create(dataset, 4, 4, 10.0, **kwargs)
+            _open_or_create(dataset, 4, 4, 10.0)
 
     def test_shared_terrain_rows_are_keyed_and_keep_first_values(self):
         terrain = create_shared_store(self.root / "terrain-rows.zarr", "terrain", 3, 4)
@@ -392,24 +350,21 @@ class TimeseriesTests(unittest.TestCase):
     def test_selector_reader_opens_shared_store_and_filters_metadata(self):
         root = self.root / "reader-v4"
         s1 = root / "S1"
-        s1.mkdir(parents=True)
         grid = fixture_grid()
-        common_store = {
-            "grid_provenance": GRID_PROVENANCE,
-            "grid_records": store_grid_records(grid),
-        }
+        from sarpyx.utils.timeseries_grid import merge_dataset_grid
+        merge_dataset_grid(root, GRID_PROVENANCE, {grid.grid_cell: grid})
+        s1.mkdir(parents=True)
         acq = create_shared_store(s1 / "acquisitions.zarr", "acquisitions", 3, 4,
-                                  **common_store)
+                                  )
         pair = create_shared_store(s1 / "pairs.zarr", "pairs", 3, 4,
-                                   **common_store)
+                                   )
         products = [
             {"product_name": f"S1A_IW_SLC__1SDV_202001{i:02d}T000000_202001{i:02d}T000025_{i:06d}",
              "time": f"2020-01-{i:02d}T00:00:00Z"}
             for i in range(1, 13)
         ]
         plan = plan_sequence(products, series_id="631", modality_id="S1_631",
-                             cell_id="123U_456R", swath="IW1",
-                              grid=grid.to_plan_record())
+                             cell_id="123U_456R", swath="IW1")
         allocate_sequence(acq, pair, plan, epsg=32633,
                            transform=(10., 0., 500000., 0., -10., 4600000.))
         value = np.ones((3, 4), dtype=np.complex64)
@@ -424,19 +379,14 @@ class TimeseriesTests(unittest.TestCase):
             "role": "acquisition", "observation_id": products[2]["product_name"],
             "sequence_index": 0,
             "step_index": 2, "cell_id": "123U_456R", "swath": "IW1",
-            "section": "publication", "record_index": 0, "field": "asset_id",
+            "section": "processing", "record_index": 0, "field": "processing_summary_json",
             "value": "a",
         }], schema=METADATA_SCHEMA), s1 / "acquisition_metadata.parquet")
         consolidate_store(s1 / "acquisitions.zarr")
         record = {"uri": "S1/acquisitions.zarr", "kind": "acquisition",
                   "sequence_index": 0, "step_index": 2, "cell_id": "123U_456R",
                   "swath": "IW1", "series_id": "631", "modality_id": "S1_631",
-                  "observation_id": products[2]["product_name"],
-                  "grid_source_identity": grid.source_identity,
-                  "grid_transform_gdal": json.dumps(grid.transform),
-                  "grid_revision": GRID_PROVENANCE["revision"],
-                  "grid_epsg": grid.epsg, "grid_height": grid.height,
-                  "grid_width": grid.width}
+                  "observation_id": products[2]["product_name"]}
         loaded = load_observation(root, record)
         self.assertEqual(loaded["sequence_index"], 0)
         self.assertEqual(loaded["step_index"], 2)
@@ -450,7 +400,8 @@ class TimeseriesTests(unittest.TestCase):
             load_observation(root, {**record, "uri": "../outside.zarr"})
 
     def test_v4_shared_publisher_end_to_end_and_incremental_pending_slots(self):
-        source = self.root / "native-v4.zarr"
+        run = self.root / "native-v4-run"
+        source = run / "tiles" / "IW1" / "123U_456R.zarr"
         native(source)
         products = [
             {"product_name": f"S1A_IW_SLC__1SDV_202001{i:02d}T000000_202001{i:02d}T000025_{i:06d}",
@@ -458,18 +409,22 @@ class TimeseriesTests(unittest.TestCase):
             for i in range(1, 13)
         ]
         plan = plan_sequence(products, series_id="631", modality_id="S1_631",
-                             cell_id="123U_456R", swath="IW1",
-                             grid=fixture_grid().to_plan_record())
+                             cell_id="123U_456R", swath="IW1")
         grid = fixture_grid()
-        membership = {
-            "series_id": "631", "modality_id": "S1_631", "modality": "S1",
-            "acquisition_mode": "IW", "membership_source": "database.parquet",
-        }
-        asset = publish_shared_tile(
-            source, self.root / "v4-dataset", plan=plan, kind="acquisition",
-            product_ids=[products[0]["product_name"]], grid=grid,
-            membership=membership, metadata=[],
-        )
+        plan_path = self.root / "native-v4-plan.json"
+        plan_path.write_text(json.dumps({
+            "schema_version": 3, "grid_source": GRID_PROVENANCE,
+            "grids": {grid.grid_cell: grid.to_plan_record()}, "plans": [plan],
+        }))
+        document = [("manifest.safe", ET.fromstring("<product><mission>S1A</mission></product>"))]
+        with patch("sarpyx.utils.timeseries_publication.annotation_documents",
+                   return_value=document):
+            manifest = publish(PublicationOptions(
+                tiles=run / "tiles", run_dir=run, dataset=self.root / "v4-dataset",
+                kind="acquisition", product=(Path(products[0]["product_name"]),),
+                sequence_plan=plan_path,
+            ))
+        asset = manifest["assets"][0]
         self.assertEqual(asset["uri"], "S1/acquisitions.zarr")
         self.assertEqual(asset["sequence_index"], 0)
         self.assertEqual(asset["step_index"], 0)
@@ -479,7 +434,11 @@ class TimeseriesTests(unittest.TestCase):
         loaded = load_observation(self.root / "v4-dataset", found[0])
         self.assertEqual(loaded["data"]["gslc"][0, 0, 3, 0, 0], 1 + 2j)
         self.assertFalse(bool(loaded["data"]["observation_present"][0, 1]))
-        self.assertTrue(verify_checksums(self.root / "v4-dataset") > 0)
+        dataset = self.root / "v4-dataset"
+        self.assertFalse((dataset / "checksums.sha256").exists())
+        with dataset_lock(dataset):
+            write_checksums(dataset)
+        self.assertTrue(verify_checksums(dataset) > 0)
 
     def test_v4_publication_cli_path_plans_and_publishes_batch(self):
         run = self.root / "v4-run"
@@ -517,12 +476,11 @@ class TimeseriesTests(unittest.TestCase):
         }
         plans = [
             plan_sequence(plan_products, series_id="631", modality_id="S1_631",
-                          cell_id=cell, swath=swath,
-                          grid=grids[cell].to_plan_record())
+                          cell_id=cell, swath=swath)
             for cell in cells for swath in swaths]
         plan_path = self.root / "sequence-plan.json"
         plan_path.write_text(json.dumps({
-            "schema_version": 3, "grid_provenance": GRID_PROVENANCE,
+            "schema_version": 3, "grid_source": GRID_PROVENANCE,
             "grids": {cell: grid.to_plan_record() for cell, grid in grids.items()},
             "plans": plans,
         }, default=lambda value: value.isoformat()))
@@ -536,9 +494,8 @@ class TimeseriesTests(unittest.TestCase):
         document = [("manifest.safe", ET.fromstring("<product><mission>S1A</mission></product>"))]
         options = PublicationOptions(
             tiles=tiles, run_dir=run, dataset=self.root / "cli-v4-dataset",
-            database=self.database, pairs=self.pairs,
             kind="acquisition", product=(Path(products[0] + ".SAFE"),),
-            run_id="run-v4", sequence_plan=plan_path,
+            sequence_plan=plan_path,
         )
         with (patch("sarpyx.utils.timeseries_publication.annotation_documents",
                     return_value=document),
@@ -551,16 +508,21 @@ class TimeseriesTests(unittest.TestCase):
               patch("sarpyx.utils.timeseries_publication.consolidate_store",
                     wraps=__import__("sarpyx.utils.timeseries_publication",
                                      fromlist=["consolidate_store"]).consolidate_store) as consolidate,
-              patch("sarpyx.utils.timeseries_publication.write_checksums",
+              patch("sarpyx.utils.timeseries_publication.normalized_fields",
                     wraps=__import__("sarpyx.utils.timeseries_publication",
-                                     fromlist=["write_checksums"]).write_checksums) as checksums):
+                                     fromlist=["normalized_fields"]).normalized_fields) as normalize,
+              patch("sarpyx.utils.timeseries_publication.processed_documents",
+                    wraps=__import__("sarpyx.utils.timeseries_publication",
+                                     fromlist=["processed_documents"]).processed_documents) as processed_load):
             manifest = publish(options)
         self.assertEqual(manifest["kind"], "acquisition")
         self.assertEqual(len(manifest["assets"]), 4)
         self.assertEqual(index_merge.call_count, 2)
         self.assertEqual(metadata_merge.call_count, 3)
         self.assertEqual(consolidate.call_count, 3)
-        self.assertEqual(checksums.call_count, 1)
+        self.assertEqual(normalize.call_count, 4)
+        self.assertEqual(processed_load.call_count, 1)
+        self.assertFalse((self.root / "cli-v4-dataset" / "checksums.sha256").exists())
         self.assertTrue((self.root / "cli-v4-dataset" / "S1" /
                          "source_metadata.parquet").exists())
         source_rows = pq.read_table(
@@ -577,11 +539,27 @@ class TimeseriesTests(unittest.TestCase):
                 Path(__file__).parents[2] / "scripts" / "plot_worldsar_timeseries_cell.py")
             plot_module = importlib.util.module_from_spec(plot_spec)
             plot_spec.loader.exec_module(plot_module)
-            tile = plot_module.Tile(
-                self.root / "cli-v4-dataset" / assets[0]["uri"], assets[0])
-            power, _ = tile.power("VV", "L3", 1)
+            observation = load_observation(self.root / "cli-v4-dataset", assets[0])
+            power = plot_module.acquisition_power(observation, "VV")
             np.testing.assert_array_equal(power, np.full((3, 4), 5.0))
-        verify_checksums(self.root / "cli-v4-dataset")
+            if cell == cells[0]:
+                product_file = self.root / "plot-products.txt"
+                product_file.write_text(products[0] + "\n")
+                output = self.root / "plots" / "acquisition.png"
+                plot_module.render(SimpleNamespace(
+                    dataset=self.root / "cli-v4-dataset", products=product_file,
+                    acquisition_index=1, cell=cell, swath="IW1",
+                    series_id="631", pol="VV", db_range=(-25, 5),
+                    output=output, pair_only=False, indices=(1, 2),
+                    coherence_threshold=.3, change_range=6,
+                    require_unwrapped=False, reference_km=None,
+                ))
+                self.assertTrue(output.is_file())
+                self.assertTrue(output.with_suffix(".json").is_file())
+        dataset = self.root / "cli-v4-dataset"
+        with dataset_lock(dataset):
+            write_checksums(dataset)
+        verify_checksums(dataset)
 
     def test_official_grid_preserves_origin_and_validates_complete_affine(self):
         grid = fixture_grid(x0=500003.0, y0=4600007.0)
@@ -604,7 +582,7 @@ class TimeseriesTests(unittest.TestCase):
         ]
         plan = plan_sequence(
             products, series_id="631", modality_id="S1_631",
-            cell_id="123U_456R", swath="IW1", grid=fixture_grid().to_plan_record(),
+            cell_id="123U_456R", swath="IW1",
         )
         self.assertEqual(len(plan["products"]), 12)
         self.assertEqual([row["step_index"] for row in plan["products"]], list(range(12)))
@@ -618,7 +596,7 @@ class TimeseriesTests(unittest.TestCase):
         self.assertEqual(shared.count((0, 1)), 1)
         self.assertEqual(plan["products"], plan_sequence(
             products, series_id="631", modality_id="S1_631",
-            cell_id="123U_456R", swath="IW1", grid=fixture_grid().to_plan_record(),
+            cell_id="123U_456R", swath="IW1",
         )["products"])
 
     def test_source_sequence_planning_reads_full_memberships_and_sorts_deterministically(self):
@@ -632,18 +610,45 @@ class TimeseriesTests(unittest.TestCase):
             "acquisition_mode": "IW",
         } for i in reversed(range(1, 13))]
         pq.write_table(pa.Table.from_pylist(rows), source)
-        plans = plan_source_sequences(source, modality_id="S1_631",
-                                       grid={"123U_456R": fixture_grid().to_plan_record()}, swaths=["IW2"])
+        products = [
+            product_id(row["product_name"])
+            for row in sorted(rows, key=lambda row: row["datetime"])
+        ]
+        pairs = self.root / "source-pairs.parquet"
+        pair_schema = pa.schema([
+            ("series_id", pa.string()), ("major_tom_id", pa.string()),
+            ("modality_id", pa.string()), ("modality", pa.string()),
+            ("acquisition_mode", pa.string()), ("pair_name", pa.string()),
+            ("master_product_name", pa.string()), ("slave_product_name", pa.string()),
+            ("master_datetime", pa.timestamp("us", tz="UTC")),
+            ("slave_datetime", pa.timestamp("us", tz="UTC")),
+            ("relative_path", pa.string()),
+        ])
+        pq.write_table(pa.Table.from_pylist([{
+            "series_id": "631", "major_tom_id": "123U_456R",
+            "modality_id": "S1_631", "modality": "S1",
+            "acquisition_mode": "IW", "pair_name": "explicit-first-edge",
+            "master_product_name": f"{products[0]}.SAFE",
+            "slave_product_name": f"{products[1]}.SAFE",
+            "master_datetime": datetime(2020, 1, 1, tzinfo=timezone.utc),
+            "slave_datetime": datetime(2020, 1, 2, tzinfo=timezone.utc),
+            "relative_path": "explicit/pair/path",
+        }], schema=pair_schema), pairs)
+        grid = {"123U_456R": fixture_grid()}
+        plans = plan_source_sequences(source, pairs, modality_id="S1_631",
+                                       grid=grid, swaths=["IW2"])
         self.assertEqual(len(plans), 1)
         self.assertEqual(plans[0]["swath"], "IW2")
+        self.assertEqual(plans[0]["edges"][0]["pair_name"], "explicit-first-edge")
+        self.assertEqual(plans[0]["edges"][0]["source_relative_path"], "explicit/pair/path")
         self.assertEqual(
             [row["product_name"] for row in plans[0]["products"]],
             [product_id(row["product_name"]) for row in sorted(
                 rows, key=lambda row: (row["datetime"], product_id(row["product_name"])))],
         )
         task_plans = plan_products_from_source(
-            source, [row["product_name"] for row in rows],
-            grid={"123U_456R": fixture_grid().to_plan_record()}, swaths=["IW2"],
+            source, pairs, [row["product_name"] for row in rows],
+            grid=grid, swaths=["IW2"],
         )
         self.assertEqual(task_plans, plans)
         from sarpyx.cli.timeseries import run_planning
@@ -652,7 +657,7 @@ class TimeseriesTests(unittest.TestCase):
         write_fixture_registry(registry, fixture_grid())
         result = run_planning(SimpleNamespace(
             database=source, modality_id="S1_631",
-            grid_registry=registry,
+            pairs=pairs, grid_registry=registry,
             swath=["IW2"], output=output,
         ))
         self.assertEqual(result, 0)
@@ -676,7 +681,7 @@ class TimeseriesTests(unittest.TestCase):
     def test_sequence_plan_rejects_bad_count_and_duplicate_products(self):
         products = [{"product_name": f"product-{i}", "time": i} for i in range(12)]
         args = dict(series_id="631", modality_id="S1_631",
-                    cell_id="123U_456R", swath="IW1", grid=fixture_grid().to_plan_record())
+                    cell_id="123U_456R", swath="IW1")
         with self.assertRaisesRegex(ValueError, "at least one"):
             plan_sequence([], **args)
         products[-1] = dict(products[0])
@@ -737,23 +742,14 @@ with dataset_lock(root):
         self.assertEqual(len(pq.read_table(dataset / "database.parquet")), 3)
         verify_checksums(dataset)
 
-    def test_pair_child_paths_use_parent_output_once(self):
+    def test_pair_swaths_are_processed_without_recursive_worker(self):
         script = Path(__file__).resolve().parents[2] / "scripts/worldsar_process_timeseries_pair.sh"
         if not script.exists():
             self.skipTest("Optional outer WorldSAR worker integration")
         text = script.read_text()
-        start = text.index('    INSAR_SUBSWATH="$swath" REQUIRED_CELL=""')
-        end = text.index('      bash "$SCRIPT_DIR/worldsar_process_timeseries_pair.sh"', start)
-        assignments = text[start:end]
-        # Execute the actual production assignments: Bash evaluates these left
-        # to right, so referencing PAIR_OUTPUT after assigning it doubles IW1.
-        result = subprocess.run(
-            ["bash", "-c", 'PAIR_OUTPUT=/parent; WORK_OUTPUT=/parent; swath=IW1; '
-             'PAIR_LOG=/log/run.log; ' + assignments +
-             """      bash -c 'printf "%s\\n%s\\n" "$PAIR_OUTPUT" "$PAIR_TILES_DIR"'"""],
-            check=True, capture_output=True, text=True,
-        )
-        self.assertEqual(result.stdout.splitlines(), ["/parent/IW1", "/parent/IW1/tiles"])
+        self.assertIn("process_pair_swath()", text)
+        self.assertIn('process_pair_swath "$swath" "$output" "$tiles" "$log"', text)
+        self.assertNotIn('bash "$SCRIPT_DIR/worldsar_process_timeseries_pair.sh"', text)
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -1052,16 +1048,17 @@ with dataset_lock(root):
             steps(timeseries_output=True, timeseries_grid_resolution=20.0,
                   official_cells=[fixture_grid()])
 
-    def test_membership_is_per_cell_and_pair_requires_both_endpoints(self):
-        table = pq.read_table(self.database)
-        row = table.to_pylist()[0]
-        row["major_tom_id"] = "other-cell"
-        pq.write_table(pa.concat_tables([table, pa.Table.from_pylist([row], schema=table.schema)]), self.database)
-        acquisition = MembershipIndex(self.database, self.pairs, [REFERENCE])
-        pair = MembershipIndex(self.database, self.pairs, [REFERENCE, SECONDARY])
-        self.assertEqual(len(acquisition.for_cell("other-cell")), 1)
-        self.assertEqual(pair.for_cell("other-cell"), [])
-        self.assertEqual(acquisition.for_cell("unassigned-cell"), [])
+    def test_frozen_plan_resolves_explicit_pair_membership(self):
+        plans = plan_source_sequences(
+            self.database, self.pairs, modality_id="S1_631",
+            grid={"123U_456R": fixture_grid()}, swaths=["IW1"],
+        )
+        self.assertEqual(len(plans), 1)
+        self.assertEqual(plans[0]["edges"][0]["pair_name"], "source-pair-name")
+        self.assertEqual(
+            plans[0]["edges"][0]["source_relative_path"],
+            "sar/S1/631/paired_products/source-pair-name/123U_456R.h5",
+        )
 
 
 if __name__ == "__main__":

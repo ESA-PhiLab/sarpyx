@@ -7,7 +7,6 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-import tempfile
 import xml.etree.ElementTree as ET
 from collections import Counter
 from math import isfinite
@@ -16,6 +15,7 @@ from zipfile import ZipFile
 
 import pyarrow as pa
 import pyarrow.parquet as pq
+from sarpyx.utils._parquet import replace_parquet_atomically
 import numpy as np
 
 
@@ -337,35 +337,8 @@ def merge_source_metadata(path, product, documents):
         schema=SOURCE_METADATA_SCHEMA,
     )
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stage:
-        temporary = Path(stage.name)
-    try:
-        pq.write_table(table, temporary, compression="zstd")
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
+    replace_parquet_atomically(path, table)
     return identity
-
-
-def write_metadata_sidecar(path, rows):
-    """Immutable flat sidecar; reject conflicting metadata at an existing path."""
-    path = Path(path)
-    table = pa.Table.from_pylist([
-        {**row, "numeric_value": _number(row.get("numeric_value"))}
-        for row in rows
-    ], schema=METADATA_SCHEMA)
-    if path.exists():
-        if not pq.read_table(path).equals(table):
-            raise ValueError(f"Conflicting metadata sidecar: {path}")
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stage:
-        temporary = Path(stage.name)
-    try:
-        pq.write_table(table, temporary, compression="zstd")
-        temporary.replace(path)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def processed_documents(run: Path):

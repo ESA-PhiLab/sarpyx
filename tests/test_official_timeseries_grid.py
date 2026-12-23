@@ -1,4 +1,5 @@
 import json
+import numpy as np
 from pathlib import Path
 import sqlite3
 
@@ -65,11 +66,10 @@ def test_raster_validation_checks_complete_affine_and_crs():
         )
 
 
-def test_frozen_grid_round_trip_and_identity():
+def test_frozen_grid_round_trip():
     grid = OfficialCellGrid.from_record(_record())
     restored = grid_from_plan_record(grid.to_plan_record())
     assert restored == grid
-    assert len(grid.source_identity) == 64
 
 
 @pytest.mark.parametrize(
@@ -96,55 +96,41 @@ def test_pinned_fixture_contains_real_cells_across_sites_zones_and_hemispheres(
     assert ("south" if grid.epsg >= 32701 else "north") == hemisphere
 
 
-def test_registry_exact_lookup_spatial_query_and_corruption_detection(tmp_path):
+def test_registry_exact_lookup_and_corruption_detection(tmp_path):
     path = tmp_path / "registry.sqlite"
     db = sqlite3.connect(path)
     db.executescript("""
         CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT NOT NULL);
         CREATE TABLE cells(
           grid_cell TEXT PRIMARY KEY, epsg INTEGER, width INTEGER, height INTEGER,
-          transform TEXT, projected_wkb BLOB, geographic_wkb BLOB, identity TEXT
-        );
-        CREATE VIRTUAL TABLE geographic_rtree USING rtree(
-          rowid, minx, maxx, miny, maxy
+          transform TEXT, projected_wkb BLOB, geographic_wkb BLOB
         );
     """)
     db.executemany("INSERT INTO metadata VALUES(?,?)", [
-        ("registry_schema_version", "2"), ("dataset", GRID_DATASET),
+        ("dataset", GRID_DATASET),
         ("revision", GRID_REVISION), ("artifact", GRID_ARTIFACT),
         ("sha256", GRID_SHA256),
         ("license", "CC-BY-SA-4.0"),
-        ("converter_identity", "prepare-major-tom-grid-v2"),
-        ("record_identity_algorithm", "official-cell-normalized-wkb-sha256-v1"),
-        ("record_count", "1"),
-        ("shape_distribution", '{"1068x1068":1}'),
-        ("lattice_phase_distribution", '{"0.000000000,0.000000000":1}'),
     ])
     record = FIXTURE["records"]["486U_639L"]
     grid = grid_from_plan_record(record)
     polygon = grid.geographic_footprint
-    db.execute("INSERT INTO cells VALUES(?,?,?,?,?,?,?,?)", (
+    db.execute("INSERT INTO cells VALUES(?,?,?,?,?,?,?)", (
         grid.grid_cell, grid.epsg, grid.width, grid.height,
         json.dumps(grid.transform),
         wkb.dumps(grid.projected_footprint),
-        wkb.dumps(polygon), grid.source_identity,
+        wkb.dumps(polygon),
     ))
-    minx, miny, maxx, maxy = polygon.bounds
-    db.execute("INSERT INTO geographic_rtree VALUES(1,?,?,?,?)",
-               (minx, maxx, miny, maxy))
     db.commit()
     db.close()
 
     with OfficialGridRegistry(path) as registry:
         assert registry.lookup(["486U_639L"])["486U_639L"] == grid
-        assert [item.grid_cell for item in registry.query_scene(polygon)] == [
-            "486U_639L"
-        ]
         with pytest.raises(ValueError, match="not found"):
             registry.lookup(["does-not-exist"])
 
     db = sqlite3.connect(path)
-    db.execute("UPDATE cells SET identity='corrupt'")
+    db.execute("UPDATE cells SET width=width+1")
     db.commit()
     db.close()
     with OfficialGridRegistry(path) as registry:
@@ -216,7 +202,7 @@ def test_real_tiling_path_accepts_frozen_records_and_preserves_pixel_values(tmp_
     ET.SubElement(band, "BAND_NAME").text = "Sigma0_VV"
     ET.ElementTree(root).write(dim)
     result = _run_tiling(
-        grid.geographic_footprint.wkt, {grid.grid_cell: grid.to_plan_record()},
+        grid.geographic_footprint.wkt, {grid.grid_cell: grid},
         Path("S1_TEST.SAFE"), dim, tmp_path / "tiles", "S1TOPS",
         None, None, None, output_name="S1_TEST",
     )
@@ -224,7 +210,7 @@ def test_real_tiling_path_accepts_frozen_records_and_preserves_pixel_values(tmp_
     assert result["actual_tiles"] == [grid.grid_cell]
     output = zarr.open_group(tmp_path / "tiles/S1_TEST" / f"{grid.grid_cell}.zarr", mode="r")
     np.testing.assert_array_equal(output["bands/Sigma0_VV"][:], signal[1:-1, 1:-1])
-    assert result["official_cells"] == {grid.grid_cell: grid.to_plan_record()}
+    assert result["official_cells"] == {grid.grid_cell: grid}
 
 
 def test_finalizer_preserves_original_error_without_full_product_wkt(tmp_path, monkeypatch):
@@ -257,12 +243,27 @@ def test_finalizer_rejects_zero_outputs(tmp_path):
 
 
 def test_alignment_recipe_matches_measured_space2_snap_probe():
-    from sarpyx.utils.timeseries_grid import snap_grid_alignment_params, validate_snap_probe
+    from sarpyx.utils.timeseries_grid import snap_grid_alignment_params
 
     evidence = json.loads((
         Path(__file__).parent / "data/major_tom_snap_probe_20261222.json"
     ).read_text())
-    validate_snap_probe(evidence)
+    assert evidence["convention"] in {"pixel-edge", "pixel-center"}
+    assert evidence["snap_version"] and evidence["commands"]
+    assert len({
+        tuple(value % 10 for value in measurement["requested_origin"])
+        for measurement in evidence["measured_transforms"]
+    }) >= 2
+    for measurement in evidence["measured_transforms"]:
+        actual = measurement["transform_gdal"]
+        envi = measurement["envi_transform_gdal"]
+        assert np.allclose(actual, envi, rtol=0, atol=1e-7)
+        assert actual[1] == 10 and actual[5] == -10
+        assert actual[2] == actual[4] == 0
+        shift = 0 if evidence["convention"] == "pixel-edge" else 5
+        for got, requested in zip((actual[0], actual[3]),
+                                  measurement["requested_origin"]):
+            assert abs((got - requested - shift + 5) % 10 - 5) <= 1e-7
     grid = grid_from_plan_record(FIXTURE["records"]["486U_639L"])
     params = snap_grid_alignment_params([grid])
     assert params["standard_grid_origin_x"] == params["standard_grid_origin_y"] == 5
@@ -273,21 +274,19 @@ def test_alignment_recipe_matches_measured_space2_snap_probe():
     assert corrected["transform_gdal"] == corrected["envi_transform_gdal"]
 
 
-def test_existing_legacy_dataset_is_not_modified(tmp_path):
-    from sarpyx.utils.timeseries_publication import _open_or_create
-    from test_timeseries_outputs import GRID_PROVENANCE, store_grid_records
+def test_existing_dataset_without_grid_authority_is_not_modified(tmp_path):
+    from sarpyx.utils.timeseries_grid import merge_dataset_grid
+    from test_timeseries_outputs import GRID_PROVENANCE
 
+    store = tmp_path / "S1" / "acquisitions.zarr"
+    store.mkdir(parents=True)
+    marker = store / "existing"
+    marker.write_bytes(b"old store")
     grid = grid_from_plan_record(FIXTURE["records"]["486U_639L"])
-    legacy = tmp_path / "grid.geojson"
-    legacy.write_text('{"historical":true}')
-    with pytest.raises(ValueError, match="fresh output root"):
-        _open_or_create(
-            tmp_path, grid.height, grid.width, grid.resolution,
-            grid_provenance=GRID_PROVENANCE, grid_records=store_grid_records(grid),
-        )
-    assert legacy.read_text() == '{"historical":true}'
-    assert not list((tmp_path / "S1").iterdir())
-    assert not (tmp_path / "grid-provenance.json").exists()
+    with pytest.raises(ValueError, match="no official-grid.json"):
+        merge_dataset_grid(tmp_path, GRID_PROVENANCE, {grid.grid_cell: grid})
+    assert marker.read_bytes() == b"old store"
+    assert not (tmp_path / "official-grid.json").exists()
 
 
 def test_task_subset_does_not_require_unrelated_cells_in_same_modality(tmp_path):
@@ -306,8 +305,20 @@ def test_task_subset_does_not_require_unrelated_cells_in_same_modality(tmp_path)
     ]
     path = tmp_path / "database.parquet"
     pq.write_table(pa.Table.from_pylist(rows), path)
+    pairs = tmp_path / "pairs.parquet"
+    pq.write_table(pa.Table.from_pylist([], schema=pa.schema([
+        ("series_id", pa.string()), ("major_tom_id", pa.string()),
+        ("modality_id", pa.string()), ("modality", pa.string()),
+        ("acquisition_mode", pa.string()), ("pair_name", pa.string()),
+        ("master_product_name", pa.string()), ("slave_product_name", pa.string()),
+        ("master_datetime", pa.timestamp("us", tz="UTC")),
+        ("slave_datetime", pa.timestamp("us", tz="UTC")),
+        ("relative_path", pa.string()),
+    ])), pairs)
     plans = plan_products_from_source(
-        path, [product], grid={selected: FIXTURE["records"][selected]}, swaths=["IW2"],
+        path, pairs, [product],
+        grid={selected: grid_from_plan_record(FIXTURE["records"][selected])},
+        swaths=["IW2"],
     )
     assert len(plans) == 1
     assert plans[0]["cell_id"] == selected
@@ -340,7 +351,7 @@ def test_frozen_plan_rejects_conflicting_artifact_provenance(tmp_path, field):
     from test_timeseries_variable_lengths import frozen_plan_payload, sequence
 
     payload = frozen_plan_payload(sequence(1))
-    payload["grid_provenance"][field] = "incorrect"
+    payload["grid_source"][field] = "incorrect"
     path = tmp_path / "plan.json"
     path.write_text(json.dumps(payload, default=str))
     with pytest.raises(ValueError, match="pin the official"):

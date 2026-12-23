@@ -13,7 +13,7 @@ def test_terrain_correction_can_preserve_subap_source_bands(monkeypatch: pytest.
         def __init__(self):
             self.calls: list[dict[str, object]] = []
 
-        def TerrainCorrection(self, **kwargs):
+        def terrain_correction(self, **kwargs):
             self.calls.append(kwargs)
             return tmp_path / "tc.dim"
 
@@ -166,52 +166,8 @@ def test_sentinel_tops_preprocessing_uses_output_local_tmp_and_removes_after_til
     assert not (output_dir / "IW3").exists()
 
 
-def test_worldsar_runner_accepts_deleted_isolated_intermediate(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    from sarpyx.snapflow import preprocessing, runner
-
-    output_dir = tmp_path / "worldsar_output"
-    tmp_root = preprocessing._create_isolated_preprocessing_root(output_dir)
-    deleted_intermediate = tmp_root / "IW3" / "tc.dim"
-    preprocessing._cleanup_isolated_preprocessing_root(deleted_intermediate, output_dir)
-
-    def fake_pipeline(*_args, **_kwargs):
-        return {"IW3": deleted_intermediate}
-
-    monkeypatch.setitem(runner.ROUTER, "S1TOPS", fake_pipeline)
-
-    result = runner._run_preprocessing(
-        tmp_path / "input.SAFE",
-        output_dir,
-        "S1TOPS",
-        orbit_type="Sentinel Precise (Auto Download)",
-        orbit_continue_on_fail=False,
-        gpt_memory="1G",
-        gpt_parallelism=1,
-        gpt_timeout=None,
-        gpt_cache_size="1G",
-        keep_intermediate=False,
-    )
-
-    assert result == {"IW3": deleted_intermediate}
-
-
-def test_find_existing_intermediates_searches_isolated_tmp_roots(tmp_path: Path) -> None:
-    from sarpyx.snapflow import preprocessing, runner
-
-    output_dir = tmp_path / "worldsar_output"
-    tmp_root = preprocessing._create_isolated_preprocessing_root(output_dir)
-    intermediate = _dimap(tmp_root / "IW3" / "tc.dim")
-
-    result = runner._find_existing_intermediates(output_dir, "S1TOPS", sentinel_swath="IW3")
-
-    assert result == {"IW3": intermediate}
-
-
 def test_final_cleanup_removes_nested_tiling_intermediates(tmp_path: Path) -> None:
-    from sarpyx.snapflow.runner import _cleanup_final_intermediates
+    from sarpyx.snapflow.cleanup import _cleanup_final_intermediates
 
     output_dir = tmp_path / "out"
     final_tc = _dimap(output_dir / "IW1" / "tc.dim")

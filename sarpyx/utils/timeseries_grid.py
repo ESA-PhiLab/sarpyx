@@ -7,10 +7,10 @@ a global lattice.
 from __future__ import annotations
 
 from dataclasses import dataclass
-import hashlib
 import json
 import math
 import sqlite3
+import tempfile
 from pathlib import Path
 from typing import Iterable, Mapping
 
@@ -26,10 +26,8 @@ GRID_ARTIFACT = "global/MT_grid_10km_global_pixel_10m.parquet"
 GRID_SHA256 = "38469aad684afd5fe94a2611625d7882545f670f7541b0f9130aa02afbeacb02"
 GRID_BYTES = 627130884
 PLAN_SCHEMA_VERSION = 3
-REGISTRY_SCHEMA_VERSION = 2
 AFFINE_CONVENTION = "GDAL pixel-edge"
 SNAP_ALIGNMENT_CONVENTION = "pixel-center"
-REGISTRY_CONVERTER_ID = "prepare-major-tom-grid-v2"
 
 
 def geographic_predicate(left, right, predicate="intersects"):
@@ -122,46 +120,6 @@ def snap_grid_alignment_params(official_grids):
     }
 
 
-def validate_snap_probe(probe):
-    """Check that the recorded measurements support the claimed convention.
-
-    This verifies internal evidence consistency, not authenticity. The operator
-    must obtain the record from the installed runtime, not fabricate one.
-    """
-    if (not isinstance(probe, Mapping)
-            or probe.get("convention") not in {"pixel-edge", "pixel-center"}
-            or not probe.get("snap_version") or not probe.get("commands")
-            or not isinstance(probe.get("measured_transforms"), list)):
-        raise ValueError("SNAP probe requires version, commands and measured transforms")
-    origins = set()
-    shift = 0 if probe["convention"] == "pixel-edge" else 5
-    for measurement in probe["measured_transforms"]:
-        if not isinstance(measurement, Mapping):
-            raise ValueError("SNAP probe requires numeric measured transforms, not placeholders")
-        try:
-            origin = tuple(map(float, measurement["requested_origin"]))
-            transform = _transform(measurement["transform_gdal"])
-            envi = _transform(measurement["envi_transform_gdal"])
-        except (KeyError, TypeError, ValueError) as error:
-            raise ValueError("SNAP probe measurement is incomplete") from error
-        if len(origin) != 2 or not all(math.isfinite(x) for x in (*origin, *transform, *envi)):
-            raise ValueError("SNAP probe measurement contains invalid coordinates")
-        if any(abs(a - b) > 1e-7 for a, b in zip(transform, envi)):
-            raise ValueError("SNAP probe DIMAP and science-band transforms disagree")
-        x0, dx, rx, y0, ry, dy = transform
-        if (abs(dx - 10) > 1e-9 or abs(dy + 10) > 1e-9
-                or abs(rx) > 1e-12 or abs(ry) > 1e-12):
-            raise ValueError("SNAP probe must measure north-up 10m output")
-        for actual, requested in zip((x0, y0), origin):
-            phase_error = (actual - requested - shift + 5) % 10 - 5
-            if abs(phase_error) > 1e-7:
-                raise ValueError("SNAP probe measurements contradict the alignment convention")
-        origins.add(tuple(value % 10 for value in origin))
-    if len(origins) < 2:
-        raise ValueError("SNAP probe requires at least two distinct tested origin phases")
-    return probe
-
-
 def _geometry_payload(value) -> bytes:
     geometry = _geometry(value)
     if geometry.is_empty or not geometry.is_valid:
@@ -180,7 +138,6 @@ class OfficialCellGrid:
     transform: tuple[float, float, float, float, float, float]
     projected_footprint: BaseGeometry
     geographic_footprint: BaseGeometry | None
-    source_identity: str
 
     @classmethod
     def from_record(cls, record: Mapping, *, tolerance_m: float = 1e-5):
@@ -245,22 +202,7 @@ class OfficialCellGrid:
             gx0, gy0, gx1, gy1 = geographic.bounds
             if gx0 < -180.000001 or gx1 > 180.000001 or gy0 < -90.000001 or gy1 > 90.000001:
                 raise ValueError(f"Official cell {name} geometry is not geographic WGS84")
-        identity_data = {
-            "grid_cell": name, "epsg": int(epsg), "transform": transform,
-            "width": width, "height": height,
-            "utm_footprint_wkb": wkb.dumps(
-                footprint.normalize(), hex=True, output_dimension=2,
-            ),
-            "geographic_footprint_wkb": (
-                wkb.dumps(geographic.normalize(), hex=True, output_dimension=2)
-                if geographic is not None else None
-            ),
-        }
-        identity = hashlib.sha256(json.dumps(
-            identity_data, sort_keys=True, separators=(",", ":")
-        ).encode()).hexdigest()
-        return cls(name, int(epsg), width, height, transform, footprint,
-                   geographic, identity)
+        return cls(name, int(epsg), width, height, transform, footprint, geographic)
 
     @property
     def affine(self):
@@ -285,7 +227,6 @@ class OfficialCellGrid:
             "grid_cell": self.grid_cell, "epsg": self.epsg,
             "width": self.width, "height": self.height,
             "transform_gdal": list(self.transform),
-            "source_identity": self.source_identity,
             "footprint_wkb_hex": wkb.dumps(
                 self.projected_footprint, hex=True, output_dimension=2
             ),
@@ -325,40 +266,35 @@ class OfficialGridRegistry:
         except sqlite3.Error as error:
             self._db.close()
             raise ValueError(f"Invalid official grid registry: {self.path}") from error
-        if metadata.get("registry_schema_version") != str(REGISTRY_SCHEMA_VERSION):
-            self._db.close()
-            raise ValueError("Unsupported official grid registry schema")
         for key, expected in (("dataset", GRID_DATASET), ("revision", GRID_REVISION),
                               ("artifact", GRID_ARTIFACT), ("sha256", GRID_SHA256)):
             if metadata.get(key) != expected:
                 self._db.close()
                 raise ValueError(f"Official grid registry provenance mismatch: {key}")
-        required_metadata = {
-            "license", "converter_identity", "record_count",
-            "shape_distribution", "lattice_phase_distribution",
-            "record_identity_algorithm",
-        }
+        required_metadata = {"license"}
         missing = required_metadata - set(metadata)
         if missing:
             self._db.close()
-            raise ValueError(
-                f"Official grid registry lacks required audit metadata: {sorted(missing)}"
-            )
-        if metadata["converter_identity"] != REGISTRY_CONVERTER_ID:
-            self._db.close()
-            raise ValueError("Unsupported official grid registry converter identity")
+            raise ValueError(f"Official grid registry lacks source metadata: {sorted(missing)}")
         if metadata["license"] != "CC-BY-SA-4.0":
             self._db.close()
             raise ValueError("Official grid registry attribution/license is invalid")
         try:
-            check = self._db.execute("PRAGMA quick_check").fetchone()[0]
-            actual_count = self._db.execute("SELECT COUNT(*) FROM cells").fetchone()[0]
+            columns = {
+                row[1] for row in self._db.execute("PRAGMA table_info(cells)")
+            }
         except sqlite3.Error as error:
             self._db.close()
             raise ValueError(f"Invalid official grid registry: {self.path}") from error
-        if check != "ok" or str(actual_count) != metadata["record_count"]:
+        required_columns = {
+            "grid_cell", "epsg", "width", "height", "transform",
+            "projected_wkb", "geographic_wkb",
+        }
+        if not required_columns <= columns:
             self._db.close()
-            raise ValueError("Official grid registry integrity/count check failed")
+            raise ValueError(
+                f"Official grid registry lacks cell columns: {sorted(required_columns - columns)}"
+            )
         self.provenance = metadata
 
     def lookup(self, cell_ids: Iterable[str]) -> dict[str, OfficialCellGrid]:
@@ -366,14 +302,14 @@ class OfficialGridRegistry:
         result = {}
         for cell in requested:
             rows = self._db.execute(
-                "SELECT epsg,width,height,transform,projected_wkb,geographic_wkb,identity "
+                "SELECT epsg,width,height,transform,projected_wkb,geographic_wkb "
                 "FROM cells WHERE grid_cell=?", (cell,)
             ).fetchall()
             if not rows:
                 raise ValueError(f"Official Major TOM cell not found: {cell}")
             if len(rows) != 1:
                 raise ValueError(f"Duplicate official Major TOM cell: {cell}")
-            epsg, width, height, encoded, projected, geographic, identity = rows[0]
+            epsg, width, height, encoded, projected, geographic = rows[0]
             transform = tuple(json.loads(encoded))
             checked = OfficialCellGrid.from_record({
                 "grid_cell": cell, "utm_crs": epsg,
@@ -381,48 +317,10 @@ class OfficialGridRegistry:
                 "geometry": wkb.loads(geographic) if geographic else None,
                 "geotransform": transform,
             })
-            if (checked.epsg, checked.width, checked.height, checked.source_identity) != (
-                    epsg, width, height, identity):
+            if (checked.epsg, checked.width, checked.height) != (epsg, width, height):
                 raise ValueError(f"Corrupt official grid registry record: {cell}")
             result[cell] = checked
         return result
-
-    def query_scene(self, geographic_geometry: BaseGeometry) -> list[OfficialCellGrid]:
-        """Find exact WGS84 footprint intersections from a geographic R-tree."""
-        if geographic_geometry.is_empty or not geographic_geometry.is_valid:
-            raise ValueError("Scene/AOI geometry must be valid and nonempty")
-        minx, miny, maxx, maxy = geographic_geometry.bounds
-        if not (-180 <= minx <= 180 and -180 <= maxx <= 180
-                and -90 <= miny <= 90 and -90 <= maxy <= 90):
-            raise ValueError("Scene/AOI geometry must use EPSG:4326 coordinates")
-        longitude_ranges = [(minx, maxx)]
-        if maxx - minx > 180:
-            from shapely import get_coordinates
-            longitudes = get_coordinates(geographic_geometry)[:, 0]
-            longitude_ranges = [
-                (float(longitudes[longitudes >= 0].min()), 180),
-                (-180, float(longitudes[longitudes < 0].max())),
-            ]
-        candidate_ids = set()
-        for west, east in longitude_ranges:
-            rows = self._db.execute("""
-            SELECT c.grid_cell
-               FROM geographic_rtree r
-               JOIN cells c ON c.rowid=r.rowid
-              WHERE r.minx <= ? AND r.maxx >= ?
-                AND r.miny <= ? AND r.maxy >= ?
-            """, (east, west, maxy, miny)).fetchall()
-            candidate_ids.update(row[0] for row in rows)
-        grids = []
-        for grid in self.lookup(sorted(candidate_ids)).values():
-            footprint = grid.geographic_footprint
-            if footprint is None:
-                raise ValueError(f"Registry cell {grid.grid_cell} has no official geographic geometry")
-            # Exact official polygon intersection; bbox candidates alone are not
-            # used to claim coverage.
-            if geographic_predicate(geographic_geometry, footprint):
-                grids.append(grid)
-        return sorted(grids, key=lambda grid: grid.grid_cell)
 
     def close(self):
         self._db.close()
@@ -443,7 +341,7 @@ def read_plan_grid(sequence_plan):
             f"Unsupported sequence-plan schema in {path}; regenerate it with "
             "the pinned Major TOM pixel-10m registry"
         )
-    provenance = payload.get("grid_provenance")
+    provenance = payload.get("grid_source")
     if not isinstance(provenance, dict) or any(
         provenance.get(key) != expected
         for key, expected in (
@@ -452,36 +350,108 @@ def read_plan_grid(sequence_plan):
         )
     ):
         raise ValueError("Sequence plan does not pin the official Major TOM pixel-10m grid")
-    if (provenance.get("license") != "CC-BY-SA-4.0"
-            or not provenance.get("registry_uri")
-            or not isinstance(provenance.get("registry_sha256"), str)
-            or len(provenance["registry_sha256"]) != 64
-            or not isinstance(provenance.get("registry_bytes"), int)
-            or not provenance.get("registry_manifest_uri")):
-        raise ValueError(
-            "Sequence plan lacks the versioned official registry artifact identity"
-        )
+    if provenance.get("license") != "CC-BY-SA-4.0":
+        raise ValueError("Sequence plan lacks official grid source attribution")
     cells = payload.get("grids")
     if not isinstance(cells, dict) or not cells:
         raise ValueError("Sequence plan contains no frozen official cell grids")
+    decoded_cells = {}
     for cell, record in cells.items():
         grid = grid_from_plan_record(record)
         if str(cell) != grid.grid_cell:
             raise ValueError("Frozen plan grid key differs from its official cell ID")
+        decoded_cells[grid.grid_cell] = grid
     plans = payload.get("plans")
     if not isinstance(plans, list) or not plans:
         raise ValueError("Sequence plan contains no source-defined plans")
+    from sarpyx.utils.timeseries_membership import planned_edges
+
+    sequence_keys, owners = set(), set()
     for plan in plans:
+        if not isinstance(plan, dict):
+            raise ValueError("Sequence plan entries must be objects")
         cell = str(plan.get("cell_id", ""))
-        if cell not in cells or plan.get("grid") != cells[cell]:
+        if cell not in decoded_cells:
             raise ValueError(f"Sequence plan grid identity is missing or conflicting for {cell}")
-    return payload, cells
+        key = tuple(str(plan.get(name, "")) for name in
+                    ("series_id", "modality_id", "cell_id", "swath"))
+        if any(not item for item in key) or key in sequence_keys:
+            raise ValueError("Sequence plan has missing or duplicate grouping keys")
+        sequence_keys.add(key)
+        products = plan.get("products")
+        if not isinstance(products, list) or not products:
+            raise ValueError(f"Sequence plan {key} has no ordered products")
+        names = []
+        for index, product in enumerate(products):
+            if (not isinstance(product, dict) or product.get("step_index") != index
+                    or not product.get("time")
+                    or product.get("series_id") != plan["series_id"]
+                    or product.get("modality_id") != plan["modality_id"]
+                    or product.get("cell_id") != plan["cell_id"]
+                    or product.get("swath") != plan["swath"]):
+                raise ValueError(f"Sequence plan {key} has incomplete product membership")
+            name = str(product.get("product_name", ""))
+            owner = (name, cell, str(plan["swath"]))
+            if not name or owner in owners:
+                raise ValueError(f"Sequence plan has missing or multiply owned product {owner}")
+            names.append(name)
+            owners.add(owner)
+        if len(set(names)) != len(names):
+            raise ValueError(f"Sequence plan {key} contains duplicate product identities")
+        edges = planned_edges(plan)
+        for edge in edges:
+            reference = products[edge["reference_step"]]["product_name"]
+            secondary = products[edge["secondary_step"]]["product_name"]
+            if (edge.get("master_product_name") != reference
+                    or edge.get("slave_product_name") != secondary
+                    or edge.get("series_id") != plan["series_id"]
+                    or edge.get("modality_id") != plan["modality_id"]):
+                raise ValueError(f"Sequence plan {key} has conflicting pair membership")
+    return payload, decoded_cells
+
+
+def select_acquisition_tasks(plan_payload, product_path, swath=None):
+    """Select every frozen task owned by one acquisition, optionally by swath."""
+    from sarpyx.utils.timeseries_metadata import product_id
+
+    selected_id = product_id(product_path)
+    representations = {
+        product["product_name"]
+        for plan in plan_payload["plans"]
+        for product in plan["products"]
+        if product_id(product["product_name"]) == selected_id
+    }
+    if len(representations) > 1:
+        raise ValueError(
+            f"Acquisition selector {selected_id!r} has ambiguous product "
+            f"representations in the frozen plan: {sorted(representations)}"
+        )
+    tasks = [
+        plan for plan in plan_payload["plans"]
+        if any(
+            product_id(product["product_name"]) == selected_id
+            for product in plan["products"]
+        )
+    ]
+    if not tasks:
+        raise ValueError(
+            f"Input acquisition {selected_id!r} is not represented in "
+            "the frozen sequence plan"
+        )
+    if swath is not None:
+        tasks = [plan for plan in tasks if plan["swath"] == swath]
+        if not tasks:
+            raise ValueError(
+                f"Requested swath {swath!r} is not planned for acquisition "
+                f"{selected_id!r}"
+            )
+    return tasks
 
 
 def grid_from_plan_record(record):
     """Reconstruct a grid exclusively from its frozen official plan record."""
     required = {"grid_cell", "epsg", "width", "height", "transform_gdal",
-                "source_identity", "footprint_wkb_hex",
+                "footprint_wkb_hex",
                 "geographic_footprint_wkb_hex"}
     if not isinstance(record, dict) or set(record) != required:
         raise ValueError("Invalid frozen official cell-grid record")
@@ -492,7 +462,6 @@ def grid_from_plan_record(record):
         footprint,
         (wkb.loads(record["geographic_footprint_wkb_hex"], hex=True)
          if record["geographic_footprint_wkb_hex"] else None),
-        str(record["source_identity"]),
     )
     # Revalidate dimensions and transform/footprint consistency.
     checked = OfficialCellGrid.from_record({
@@ -501,7 +470,78 @@ def grid_from_plan_record(record):
         "geometry": grid.geographic_footprint,
         "geotransform": grid.transform,
     })
-    if (checked.width, checked.height, checked.source_identity) != (
-            grid.width, grid.height, grid.source_identity):
+    if (checked.epsg, checked.width, checked.height, checked.transform) != (
+            grid.epsg, grid.width, grid.height, grid.transform):
         raise ValueError("Frozen official cell-grid identity is inconsistent")
     return grid
+
+
+def read_dataset_grid(path):
+    """Load the one authoritative dataset grid definition."""
+    document = json.loads(Path(path).read_text(encoding="utf-8"))
+    source = document.get("source")
+    if not isinstance(source, dict) or any(
+        source.get(key) != expected
+        for key, expected in (
+            ("dataset", GRID_DATASET), ("revision", GRID_REVISION),
+            ("artifact", GRID_ARTIFACT), ("sha256", GRID_SHA256),
+            ("license", "CC-BY-SA-4.0"),
+        )
+    ):
+        raise ValueError("Dataset official-grid.json has invalid source attribution")
+    records = document.get("cells")
+    if not isinstance(records, dict) or not records:
+        raise ValueError("Dataset official-grid.json contains no cells")
+    cells = {}
+    for cell_id, record in records.items():
+        grid = grid_from_plan_record(record)
+        if str(cell_id) != grid.grid_cell:
+            raise ValueError("Dataset official-grid.json cell key differs from its record")
+        cells[grid.grid_cell] = grid
+    return source, cells
+
+
+def merge_dataset_grid(dataset, source, new_cells):
+    """Merge validated cells into official-grid.json; caller holds dataset lock."""
+    root = Path(dataset)
+    path = root / "official-grid.json"
+    if path.exists():
+        existing_source, cells = read_dataset_grid(path)
+        if existing_source != source:
+            raise ValueError("Dataset official grid source differs from the frozen plan")
+    else:
+        if any((root / item).exists() for item in ("database.parquet", "pairs.parquet", "S1")):
+            raise ValueError(
+                "Existing dataset has stores/indexes but no official-grid.json; "
+                "use a fresh output root"
+            )
+        cells = {}
+    merged = dict(cells)
+    for cell_id, grid in new_cells.items():
+        if not isinstance(grid, OfficialCellGrid) or grid.grid_cell != str(cell_id):
+            raise ValueError("Dataset grid merge requires decoded official cell objects")
+        previous = merged.get(grid.grid_cell)
+        if previous is not None and previous.to_plan_record() != grid.to_plan_record():
+            raise ValueError(f"Dataset official cell definition conflicts: {grid.grid_cell}")
+        merged[grid.grid_cell] = grid
+    document = {
+        "source": dict(source),
+        "cells": {
+            cell_id: grid.to_plan_record() for cell_id, grid in sorted(merged.items())
+        },
+    }
+    root.mkdir(parents=True, exist_ok=True)
+    encoded = json.dumps(document, sort_keys=True, indent=2) + "\n"
+    if path.exists() and path.read_text(encoding="utf-8") == encoded:
+        return merged
+    with tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=root, delete=False,
+    ) as stage:
+        stage.write(encoded)
+        temporary = Path(stage.name)
+    try:
+        (root / "checksums.sha256").unlink(missing_ok=True)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+    return merged

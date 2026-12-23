@@ -4,12 +4,12 @@ from __future__ import annotations
 from collections import defaultdict
 from pathlib import Path
 import re
-import tempfile
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from sarpyx.utils.timeseries_metadata import product_id
+from sarpyx.utils._parquet import replace_parquet_atomically
 
 def pair_graph(step_count, pairing="both"):
     """Return requested first-reference/consecutive edges for any sequence length.
@@ -42,7 +42,9 @@ def planned_edges(plan):
     count = len(plan.get("products", []))
     if count < 1:
         raise ValueError("A sequence requires at least one product")
-    edges = plan.get("edges", pair_graph(count))
+    edges = plan.get("edges")
+    if not isinstance(edges, list):
+        raise ValueError("A frozen sequence plan must contain its requested edge list")
     seen = set()
     for index, edge in enumerate(edges):
         ref, sec = edge.get("reference_step"), edge.get("secondary_step")
@@ -56,7 +58,7 @@ def planned_edges(plan):
 
 
 def plan_sequence(products, *, series_id, modality_id, cell_id, swath,
-                  grid, pairing="both"):
+                  pairing="both", edges=None):
     """Resolve stable selectors for a nonempty ordered acquisition sequence.
 
     Each item is a mapping with ``product_name`` and ``time``. Ordering is
@@ -65,12 +67,6 @@ def plan_sequence(products, *, series_id, modality_id, cell_id, swath,
     """
     if not all((series_id, modality_id, cell_id, swath)):
         raise ValueError("Source sequence keys are required")
-    from sarpyx.utils.timeseries_grid import grid_from_plan_record
-
-    resolved_grid = grid_from_plan_record(grid)
-    if resolved_grid.grid_cell != str(cell_id):
-        raise ValueError("Frozen official grid cell ID differs from sequence cell")
-    grid = resolved_grid.to_plan_record()
     products = list(products)
     if not products:
         raise ValueError("A sequence requires at least one product")
@@ -82,31 +78,64 @@ def plan_sequence(products, *, series_id, modality_id, cell_id, swath,
         raise ValueError("Every planned product requires its expected sensing time")
     identity = {
         "series_id": str(series_id), "modality_id": str(modality_id),
-        "cell_id": str(cell_id), "swath": str(swath), "grid": dict(grid),
+        "cell_id": str(cell_id), "swath": str(swath),
     }
+    planned_products = []
+    for index, row in enumerate(products):
+        planned_products.append({
+            **row, "series_id": str(series_id),
+            "modality_id": str(modality_id), "cell_id": str(cell_id),
+            "swath": str(swath), "step_index": index,
+            "modality": str(row.get("modality", "S1")),
+            "acquisition_mode": str(row.get(
+                "acquisition_mode", "IW" if "_IW_" in names[index] else "",
+            )),
+            "source_datetime": times[index].isoformat()
+            if hasattr(times[index], "isoformat") else str(times[index]),
+            "product_name": names[index], "time": times[index],
+        })
+    if edges is None:
+        edges = []
+        for edge in pair_graph(len(products), pairing):
+            reference = planned_products[edge["reference_step"]]
+            secondary = planned_products[edge["secondary_step"]]
+            edges.append({
+                **edge, "series_id": str(series_id),
+                "modality_id": str(modality_id),
+                "modality": str(reference.get("modality", "S1")),
+                "acquisition_mode": str(reference.get("acquisition_mode", "")),
+                "pair_name": f"{names[edge['reference_step']]}__{names[edge['secondary_step']]}",
+                "master_product_name": names[edge["reference_step"]],
+                "slave_product_name": names[edge["secondary_step"]],
+                "master_datetime": planned_products[edge["reference_step"]]["source_datetime"],
+                "slave_datetime": planned_products[edge["secondary_step"]]["source_datetime"],
+                "source_relative_path": None,
+                "membership_source": "database.parquet:endpoint_intersection",
+            })
     return {
         **identity,
-        "products": [
-            {"step_index": index, "product_name": name, "time": times[index]}
-            for index, name in enumerate(names)
-        ],
-        "edges": pair_graph(len(products), pairing),
+        "products": planned_products,
+        "edges": edges,
     }
 
 
-def plan_source_sequences(database, *, modality_id, grid, swaths=None,
-                          source_order=None, pairing="both", cell_ids=None):
+def plan_source_sequences(database, pairs, *, modality_id, grid, swaths=None,
+                          source_order=None, pairing="both", cell_ids=None,
+                          product_names=None):
     """Resolve source membership/order before workers launch.
 
     The source database remains read-only. When no explicit source order mapping
     is supplied, products are sorted by UTC sensing time and then product ID.
     """
-    columns = ["major_tom_id", "modality_id", "product_name", "datetime",
-               "acquisition_mode"]
+    available = set(pq.read_schema(database).names)
+    columns = ["major_tom_id", "modality_id", "modality", "product_name",
+               "datetime", "acquisition_mode"]
+    if "relative_path" in available:
+        columns.append("relative_path")
     if source_order is None:
         source_order_column = next(
             (name for name in ("sequence_order", "step_index", "sequence_index", "order")
-             if name in pq.read_schema(database).names),
+             if name in available),
             None,
         )
     else:
@@ -118,11 +147,59 @@ def plan_source_sequences(database, *, modality_id, grid, swaths=None,
     ]
     if cell_ids is not None:
         filters.append(("major_tom_id", "in", list(cell_ids)))
+    if product_names is not None:
+        identifiers = [product_id(value) for value in product_names]
+        spellings = [name + suffix for name in identifiers
+                     for suffix in ("", ".SAFE", ".zip", ".SAFE.zip")]
+        filters.append(("product_name", "in", spellings))
     table = pq.read_table(database, columns=columns, filters=filters)
     rows = table.to_pylist()
     if not rows:
         raise ValueError(f"No source memberships for modality {modality_id}")
-    series_id = str(modality_id).split("_", 1)[-1]
+    pair_schema = set(pq.read_schema(pairs).names)
+    pair_columns = ["series_id", "major_tom_id", "modality_id", "modality",
+                    "acquisition_mode", "pair_name", "master_product_name",
+                    "slave_product_name", "master_datetime", "slave_datetime"]
+    relative_path_column = "relative_path" if "relative_path" in pair_schema else None
+    if relative_path_column:
+        pair_columns.append(relative_path_column)
+    pair_filters = [
+        ("modality", "=", "S1"), ("modality_id", "=", str(modality_id)),
+    ]
+    if cell_ids is not None:
+        pair_filters.append(("major_tom_id", "in", list(cell_ids)))
+    if product_names is not None:
+        pair_filters.extend([
+            ("master_product_name", "in", spellings),
+            ("slave_product_name", "in", spellings),
+        ])
+    pair_rows = pq.read_table(
+        pairs, columns=pair_columns, filters=pair_filters,
+    ).to_pylist()
+    series_by_modality = {}
+    pair_memberships = {}
+    for pair in pair_rows:
+        group = _safe(pair["series_id"])
+        previous = series_by_modality.setdefault(pair["modality_id"], group)
+        if previous != group:
+            raise ValueError(f"Conflicting series IDs for {pair['modality_id']}")
+        key = (
+            str(pair["major_tom_id"]), product_id(pair["master_product_name"]),
+            product_id(pair["slave_product_name"]),
+        )
+        normalized = {
+            "pair_name": pair["pair_name"],
+            "master_datetime": pair["master_datetime"].isoformat(),
+            "slave_datetime": pair["slave_datetime"].isoformat(),
+            "source_relative_path": pair.get(relative_path_column),
+            "membership_source": "pairs.parquet",
+        }
+        previous_pair = pair_memberships.setdefault(key, normalized)
+        if previous_pair != normalized:
+            raise ValueError(f"Conflicting explicit pair membership for {key}")
+    series_id = series_by_modality.get(
+        str(modality_id), str(modality_id).split("_", 1)[-1],
+    )
     grouped = defaultdict(dict)
     modes = defaultdict(set)
     observed_order = {}
@@ -131,7 +208,13 @@ def plan_source_sequences(database, *, modality_id, grid, swaths=None,
         modes[cell].add(str(row.get("acquisition_mode") or "").upper())
         name = product_id(row["product_name"])
         time = row["datetime"]
-        record = {"product_name": name, "time": time}
+        record = {
+            "product_name": name, "time": time,
+            "modality": str(row["modality"]),
+            "acquisition_mode": str(row["acquisition_mode"]),
+            "source_relative_path": row.get("relative_path"),
+            "membership_source": "database.parquet",
+        }
         if source_order_column:
             order = row.get(source_order_column)
             if order is None:
@@ -166,9 +249,36 @@ def plan_source_sequences(database, *, modality_id, grid, swaths=None,
         for swath in planned_swaths:
             if cell not in grid:
                 raise ValueError(f"No frozen official grid record for membership cell {cell}")
+            grid_cell = grid[cell]
+            if getattr(grid_cell, "grid_cell", None) != cell:
+                raise ValueError(f"Planning requires decoded grid object for {cell}")
+            owner_products = products
+            owner_names = [product["product_name"] for product in owner_products]
+            base_edges = pair_graph(len(owner_products), pairing)
+            resolved_edges = []
+            for edge in base_edges:
+                reference = owner_products[edge["reference_step"]]
+                secondary = owner_products[edge["secondary_step"]]
+                pair_key = (cell, reference["product_name"], secondary["product_name"])
+                resolved = pair_memberships.get(pair_key)
+                edge_membership = {
+                    "series_id": series_id, "modality_id": str(modality_id),
+                    "modality": str(reference["modality"]),
+                    "acquisition_mode": str(reference["acquisition_mode"]),
+                    "pair_name": f"{reference['product_name']}__{secondary['product_name']}",
+                    "master_product_name": reference["product_name"],
+                    "slave_product_name": secondary["product_name"],
+                    "master_datetime": reference["time"].isoformat(),
+                    "slave_datetime": secondary["time"].isoformat(),
+                    "source_relative_path": None,
+                    "membership_source": "database.parquet:endpoint_intersection",
+                }
+                if resolved is not None:
+                    edge_membership.update(resolved)
+                resolved_edges.append({**edge, **edge_membership})
             plan = plan_sequence(
                 products, series_id=series_id, modality_id=modality_id,
-                cell_id=cell, swath=swath, grid=grid[cell], pairing=pairing,
+                cell_id=cell, swath=swath, pairing=pairing, edges=resolved_edges,
             )
             for product in products:
                 owner = (product["product_name"], cell, swath)
@@ -179,7 +289,7 @@ def plan_source_sequences(database, *, modality_id, grid, swaths=None,
     return plans
 
 
-def plan_products_from_source(database, products, *, grid, swaths=None, pairing="both"):
+def plan_products_from_source(database, pairs, products, *, grid, swaths=None, pairing="both"):
     """Resolve only requested products, using their ordinary source order."""
     identifiers = [product_id(value) for value in products]
     if not identifiers or len(set(identifiers)) != len(identifiers):
@@ -200,24 +310,16 @@ def plan_products_from_source(database, products, *, grid, swaths=None, pairing=
     ownership = {}
     for modality_id in modality_ids:
         for plan in plan_source_sequences(
-            database, modality_id=modality_id, grid=grid,
+            database, pairs, modality_id=modality_id, grid=grid,
             swaths=swaths, pairing=pairing, cell_ids=grid.keys(),
+            product_names=identifiers,
         ):
-            selected = [row for row in plan["products"] if row["product_name"] in identifiers]
-            if not selected:
-                continue
-            plan = plan_sequence(
-                selected, series_id=plan["series_id"], modality_id=plan["modality_id"],
-                cell_id=plan["cell_id"], swath=plan["swath"],
-                grid=grid[plan["cell_id"]],
-                pairing=pairing,
-            )
             planned = [row["product_name"] for row in plan["products"]]
             for product in planned:
                 owner = (product, plan["cell_id"], plan["swath"])
-                previous = ownership.setdefault(owner, (
-                    plan["series_id"], plan["modality_id"], plan["cell_id"], plan["swath"]))
-                if previous != (plan["series_id"], plan["modality_id"], plan["cell_id"], plan["swath"]):
+                group = (plan["series_id"], plan["modality_id"])
+                previous = ownership.setdefault(owner, group)
+                if previous != group:
                     raise ValueError(f"Overlapping source sequence ownership: {owner}")
             plans.append(plan)
     if not plans:
@@ -227,19 +329,15 @@ def plan_products_from_source(database, products, *, grid, swaths=None, pairing=
 
 SERIES_SCHEMA = pa.schema([
     *[(name, pa.string()) for name in (
-        "cell_id", "swath", "kind", "observation_id", "asset_id", "uri",
+        "cell_id", "swath", "kind", "observation_id", "uri",
         "series_id", "modality_id", "modality", "acquisition_mode",
         "source_datetime", "pair_name", "master_datetime", "slave_datetime",
         "source_relative_path", "membership_source",
-        "metadata_uri", "terrain_uri", "processing_fingerprint",
+        "metadata_uri", "terrain_uri",
         "product_name", "master_product_name", "slave_product_name",
-        "grid_source_identity", "grid_transform_gdal", "grid_revision",
     )],
     ("sequence_index", pa.int64()), ("step_index", pa.int64()),
     ("edge_index", pa.int64()), ("terrain_sample_index", pa.int64()),
-    ("height", pa.int64()), ("width", pa.int64()),
-    ("grid_epsg", pa.int64()), ("grid_height", pa.int64()),
-    ("grid_width", pa.int64()),
 ])
 
 
@@ -249,97 +347,6 @@ def _safe(value):
         raise ValueError(f"Unsafe source grouping ID: {value!r}")
     return value
 
-
-class MembershipIndex:
-    """Small projected index for the input acquisitions, not a spatial inference."""
-
-    def __init__(self, database, pairs, acquisition_ids):
-        self.ids = list(acquisition_ids)
-        spellings = [name + suffix for name in self.ids for suffix in ("", ".SAFE", ".zip", ".SAFE.zip")]
-        rows = pq.read_table(
-            database,
-            columns=["major_tom_id", "modality_id", "modality", "acquisition_mode",
-                     "product_name", "datetime"],
-            filters=[("modality", "=", "S1"), ("product_name", "in", spellings)],
-        ).to_pylist()
-        if not rows:
-            raise ValueError("Input acquisitions have no memberships in database.parquet")
-        found_ids = {product_id(row["product_name"]) for row in rows}
-        missing = set(self.ids) - found_ids
-        if missing:
-            raise ValueError(f"Acquisitions missing from database.parquet: {sorted(missing)}")
-        modality_ids = sorted({row["modality_id"] for row in rows})
-        pair_rows = pq.read_table(
-            pairs,
-            columns=["series_id", "major_tom_id", "modality_id", "modality",
-                     "acquisition_mode", "pair_name", "master_product_name",
-                     "slave_product_name", "master_datetime", "slave_datetime",
-                     "relative_path"],
-            filters=[("modality", "=", "S1"), ("modality_id", "in", modality_ids)],
-        ).to_pylist()
-        series = {}
-        for row in pair_rows:
-            group = _safe(row["series_id"])
-            previous = series.setdefault(row["modality_id"], group)
-            if previous != group:
-                raise ValueError(f"Conflicting series IDs for {row['modality_id']}")
-        self.acquisitions = defaultdict(dict)
-        self.pairs = defaultdict(dict)
-        for row in rows:
-            modality_id = _safe(row["modality_id"])
-            group = series.get(modality_id)
-            if group is None:
-                # database.parquet has modality_id, not series_id. The source
-                # schema encodes it as <modality>_<series_id>.
-                prefix = row["modality"] + "_"
-                if not modality_id.startswith(prefix):
-                    raise ValueError(f"Cannot resolve source series for {modality_id}")
-                group = _safe(modality_id[len(prefix):])
-            membership = {
-                "series_id": group, "modality_id": modality_id,
-                "modality": _safe(row["modality"]),
-                "acquisition_mode": row["acquisition_mode"],
-                "source_datetime": row["datetime"].isoformat(),
-            }
-            key = (product_id(row["product_name"]), row["major_tom_id"])
-            self.acquisitions[key][modality_id] = membership
-        for row in pair_rows:
-            reference, secondary = product_id(row["master_product_name"]), product_id(row["slave_product_name"])
-            if [reference, secondary] != self.ids:
-                continue
-            key = (reference, secondary, row["major_tom_id"])
-            self.pairs[key][row["modality_id"]] = {
-                "series_id": _safe(row["series_id"]),
-                "modality_id": _safe(row["modality_id"]),
-                "modality": _safe(row["modality"]),
-                "acquisition_mode": row["acquisition_mode"],
-                "pair_name": row["pair_name"],
-                "master_datetime": row["master_datetime"].isoformat(),
-                "slave_datetime": row["slave_datetime"].isoformat(),
-                "source_relative_path": row["relative_path"],
-                "membership_source": "pairs.parquet",
-            }
-
-    def for_cell(self, cell):
-        reference = self.acquisitions.get((self.ids[0], cell), {})
-        if len(self.ids) == 1:
-            return [{**row, "membership_source": "database.parquet"} for row in reference.values()]
-        secondary = self.acquisitions.get((self.ids[1], cell), {})
-        memberships = {}
-        for modality_id in reference.keys() & secondary.keys():
-            left, right = reference[modality_id], secondary[modality_id]
-            memberships[modality_id] = {
-                **{key: left[key] for key in ("series_id", "modality_id", "modality", "acquisition_mode")},
-                "pair_name": "__".join(self.ids),
-                "master_datetime": left["source_datetime"],
-                "slave_datetime": right["source_datetime"],
-                "source_relative_path": None,
-                "membership_source": "database.parquet:endpoint_intersection",
-            }
-        # Explicit source pair membership takes precedence over inferred
-        # membership for newly requested edges of the same source timeseries.
-        memberships.update(self.pairs.get((*self.ids, cell), {}))
-        return list(memberships.values())
 
 
 def update_dataset_index(dataset, kind, rows):
@@ -355,11 +362,5 @@ def update_dataset_index(dataset, kind, rows):
             raise ValueError(f"Conflicting dataset index row: {key}")
         records[key] = normalized
     table = pa.Table.from_pylist([records[key] for key in sorted(records)], schema=SERIES_SCHEMA)
-    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as stage:
-        temporary = Path(stage.name)
-    try:
-        pq.write_table(table, temporary, compression="zstd")
-        temporary.replace(target)
-    finally:
-        temporary.unlink(missing_ok=True)
+    replace_parquet_atomically(target, table)
     return target

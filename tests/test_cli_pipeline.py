@@ -8,21 +8,22 @@ from pathlib import Path
 import pytest
 
 from sarpyx.cli.main import create_parser as create_main_parser
+from sarpyx.cli import convert as convert_cli
 from sarpyx.cli import pipeline as pipeline_cli
 from sarpyx.cli.pipeline import create_parser, parse_params, run
 from sarpyx.pipelines import runner as pipeline_runner
 
 
 def test_tile_selection_rejects_registry_paths():
-    from sarpyx.snapflow.tile_selection import select_intersecting_grid_rectangles
+    from sarpyx.snapflow.tile_selection import select_intersecting_cells
 
-    with pytest.raises(ValueError, match="resolved official-cell definitions"):
-        select_intersecting_grid_rectangles(
+    with pytest.raises(ValueError, match="decoded official-cell definitions"):
+        select_intersecting_cells(
             "POLYGON ((0 0,1 0,1 1,0 1,0 0))", Path("/tmp/registry.sqlite"),
         )
 
 
-def test_registry_replacement_backup_preserves_entire_bundle(tmp_path):
+def test_registry_builder_refuses_existing_destination_before_download(tmp_path):
     root = Path(__file__).resolve().parents[2]
     script = root / "scripts" / "prepare_major_tom_grid.py"
     spec = importlib.util.spec_from_file_location("prepare_major_tom_grid_fixture", script)
@@ -30,24 +31,12 @@ def test_registry_replacement_backup_preserves_entire_bundle(tmp_path):
     spec.loader.exec_module(module)
 
     registry = tmp_path / "major-tom-10m-v2.sqlite"
-    old_bundle = {
-        registry: b"old sqlite",
-        tmp_path / "manifest.json": b"old manifest",
-        tmp_path / "checksums.sha256": b"old checksums",
-        tmp_path / "ATTRIBUTION.txt": b"old attribution",
-    }
-    for path, content in old_bundle.items():
-        path.write_bytes(content)
-
-    backup = module._backup_registry_bundle(registry)
-
-    assert backup.is_dir()
-    assert {
-        path.name: path.read_bytes() for path in backup.iterdir()
-    } == {
-        path.name: content for path, content in old_bundle.items()
-    }
-    assert registry.read_bytes() == b"old sqlite"
+    registry.write_bytes(b"existing registry")
+    artifact = tmp_path / "missing-artifact.parquet"
+    with pytest.raises(FileExistsError, match="Refusing to overwrite"):
+        module.prepare(artifact, registry, download=True)
+    assert registry.read_bytes() == b"existing registry"
+    assert not artifact.exists()
 
 
 def test_parse_params_coerces_json_values():
@@ -97,7 +86,7 @@ sys.meta_path.insert(0, BlockHeavyRuntime())
 from sarpyx.cli.main import create_parser
 
 help_text = create_parser().format_help()
-assert "worldsar" in help_text
+assert "worldsar" not in help_text
 assert "pipeline" in help_text
 """
     result = subprocess.run(
@@ -158,7 +147,7 @@ def test_pipeline_cli_rejects_direct_registry_tiling_before_gpt(monkeypatch, tmp
     assert captured == {}
 
 
-def test_pipeline_cli_prints_warnings_at_end(monkeypatch, tmp_path: Path, capsys):
+def test_pipeline_cli_records_the_executed_recipe_once(monkeypatch, tmp_path: Path, capsys):
     master = tmp_path / "master.SAFE"
     slave = tmp_path / "slave.SAFE"
     master.mkdir()
@@ -178,15 +167,52 @@ def test_pipeline_cli_prints_warnings_at_end(monkeypatch, tmp_path: Path, capsys
             str(tmp_path / "cuts"),
             "--gpt-path",
             sys.executable,
+            "--gpt-parallelism",
+            "3",
+            "--param",
+            "subswath=IW2",
         ]
     )
 
     assert run(args) == 0
-    lines = capsys.readouterr().out.splitlines()
-    assert lines[0].startswith("Pipeline result:")
-    assert lines[1] == "Pipeline warnings:"
-    assert "WARNING: No --grid-registry or --sequence-plan was supplied; tiling will fail rather than use a legacy grid." in lines
-    assert "WARNING: --product-wkt was not supplied; sarpyx will derive the tiling footprint from the processed raster when possible." in lines
+    assert capsys.readouterr().out.startswith("Pipeline result:")
+    record = json.loads((tmp_path / "out" / "execution.json").read_text())
+    assert record["pipeline"] == "s1_insar"
+    assert record["parameters"] == {"subswath": "IW2"}
+    assert record["gpt"]["parallelism"] == 3
+    assert "result" not in record
+    assert "sequence_plan" not in record
+    assert "grid_registry" not in record
+
+
+def test_convert_h5_to_zarr_command_calls_existing_converter(monkeypatch, tmp_path: Path):
+    from sarpyx.utils import worldsar_tiles
+
+    captured = {}
+
+    def convert(**kwargs):
+        captured.update(kwargs)
+        return tmp_path / "converted.zarr"
+
+    monkeypatch.setattr(worldsar_tiles, "convert_tile_h5_to_zarr", convert)
+    assert create_main_parser().parse_args([
+        "convert-h5-to-zarr", "--input", "source.h5",
+        "--chunk-size", "12", "17", "--overwrite",
+    ]).func.__name__ == "convert_h5_to_zarr"
+    args = create_main_parser().parse_args([
+        "convert-h5-to-zarr", "--input", "source.h5",
+        "--chunk-size", "12", "17", "--overwrite",
+    ])
+    assert convert_cli.convert_h5_to_zarr(args) == 0
+    assert captured == {
+        "input_path": "source.h5", "output_path": None,
+        "chunk_size": (12, 17), "overwrite": True,
+    }
+
+
+def test_pipeline_parser_rejects_retired_grid_path():
+    with pytest.raises(SystemExit):
+        create_parser().parse_args(["s1_insar", "--grid-path", "grid.json"])
 
 
 def test_insar_pipeline_rejects_direct_grid_before_gpt(monkeypatch, tmp_path: Path):
@@ -222,22 +248,6 @@ def test_insar_pipeline_rejects_direct_grid_before_gpt(monkeypatch, tmp_path: Pa
     assert captured == {}
 
 
-def test_retired_grid_path_recommends_preparation_then_frozen_plan(tmp_path: Path):
-    with pytest.raises(ValueError) as caught:
-        pipeline_runner.run_pipeline_target(
-            "s1_insar",
-            master=tmp_path / "master.SAFE",
-            slave=tmp_path / "slave.SAFE",
-            output_dir=tmp_path / "out",
-            grid_path=tmp_path / "retired.geojson",
-        )
-    message = str(caught.value)
-    assert "automatic preparation" in message
-    assert "--grid-registry" in message
-    assert "--sequence-plan" in message
-    assert "--grid-registry is not a processing argument" in message
-
-
 def test_sequence_plan_supplies_recipe_resolution_and_runtime_grid(monkeypatch, tmp_path: Path):
     master = tmp_path / "master.SAFE"
     slave = tmp_path / "slave.SAFE"
@@ -250,16 +260,6 @@ def test_sequence_plan_supplies_recipe_resolution_and_runtime_grid(monkeypatch, 
             "s1_insar", master=master, slave=slave,
             output_dir=tmp_path / "out", cuts_outdir=tmp_path / "cuts",
             params={"timeseries_output": True}, sequence_plan=plan,
-        )
-
-
-def test_timeseries_selection_and_cutter_receive_explicit_grid_settings():
-    from sarpyx.snapflow.tile_selection import select_intersecting_grid_rectangles
-
-    with pytest.raises(ValueError, match="obsolete"):
-        select_intersecting_grid_rectangles(
-            "POLYGON ((0 0,1 0,1 1,0 1,0 0))", {},
-            timeseries_grid_settings={"height": 1000},
         )
 
 
@@ -276,6 +276,69 @@ def test_pipeline_without_sequence_plan_does_not_use_stale_environment_plan(monk
         )
 
 
+def test_acquisition_plan_selects_all_tasks_and_rejects_unknown_or_conflicting_swath(
+    monkeypatch, tmp_path: Path
+):
+    from sarpyx.utils import timeseries_grid
+
+    product = tmp_path / "product.SAFE"
+    product.mkdir()
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text("{}", encoding="utf-8")
+    plans = [
+        {"swath": "IW1", "cell_id": "cell-a",
+         "products": [{"product_name": "product", "step_index": 0}]},
+        {"swath": "IW2", "cell_id": "cell-b",
+         "products": [{"product_name": "product", "step_index": 0}]},
+    ]
+    monkeypatch.setattr(
+        timeseries_grid, "read_plan_grid",
+        lambda _: ({"plans": plans}, {"cell-a": object(), "cell-b": object()}),
+    )
+    captured = {}
+    monkeypatch.setattr(pipeline_runner, "_configure_snap", lambda *_: None)
+
+    def fake_run_single(*args):
+        captured["official_cells"] = args[-1]
+        return tmp_path / "result.dim"
+
+    monkeypatch.setattr(
+        pipeline_runner, "_run_single", fake_run_single,
+    )
+
+    pipeline_runner.run_pipeline_target(
+        "s1_tops", input_path=product, output_dir=tmp_path / "out",
+        cuts_outdir=tmp_path / "cuts", sequence_plan=plan_path,
+        params={"timeseries_output": True},
+    )
+    assert set(captured["official_cells"]) == {"cell-a", "cell-b"}
+
+    ambiguous = {"plans": [
+        plans[0],
+        {
+            "swath": "IW2", "cell_id": "cell-b",
+            "products": [{"product_name": "product.SAFE", "step_index": 0}],
+        },
+    ]}
+    with pytest.raises(ValueError, match="ambiguous product representations"):
+        timeseries_grid.select_acquisition_tasks(ambiguous, product)
+
+    unknown = tmp_path / "unknown.SAFE"
+    unknown.mkdir()
+    with pytest.raises(ValueError, match="not represented"):
+        pipeline_runner.run_pipeline_target(
+            "s1_tops", input_path=unknown,
+            output_dir=tmp_path / "out", cuts_outdir=tmp_path / "cuts",
+            sequence_plan=plan_path, params={"timeseries_output": True},
+        )
+    with pytest.raises(ValueError, match="not planned"):
+        pipeline_runner.run_pipeline_target(
+            "s1_tops", input_path=product, output_dir=tmp_path / "out",
+            cuts_outdir=tmp_path / "cuts", sequence_plan=plan_path,
+            params={"timeseries_output": True, "sentinel_swath": "IW3"},
+        )
+
+
 def test_insar_pipeline_with_cuts_outdir_rejects_without_plan(monkeypatch, tmp_path: Path):
     master = tmp_path / "master.SAFE"
     slave = tmp_path / "slave.SAFE"
@@ -289,19 +352,12 @@ def test_insar_pipeline_with_cuts_outdir_rejects_without_plan(monkeypatch, tmp_p
         )
 
 
-def test_timeseries_pair_worker_uses_registry_and_frozen_plan_not_geojson():
+def test_timeseries_worker_uses_frozen_plan_without_execution_registry():
     script = (Path(__file__).resolve().parents[2] /
               "scripts/worldsar_process_timeseries_pair.sh").read_text()
     assert "GRID_REGISTRY_PATH" not in script
+    assert "--grid-registry" not in script
     assert "--sequence-plan" in script
-    assert "GRID_PATH" not in script
-
-
-def test_cli_warning_inspection_does_not_construct_unresolved_timeseries_recipe():
-    # The frozen grid/probe is resolved later by the runner, not by warnings.
-    assert pipeline_cli._has_worldsar_tiling_step(
-        "s1_insar", {"timeseries_output": True},
-    )
 
 
 def test_pipeline_runner_loads_external_single_product_file(tmp_path: Path):

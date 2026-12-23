@@ -17,11 +17,11 @@ import zarr
 from sarpyx.cli.main import main
 from sarpyx.utils.timeseries import find_assets, load_observation
 from sarpyx.utils.timeseries_grid import OfficialCellGrid
-from sarpyx.utils.timeseries_integrity import verify_checksums
+from sarpyx.utils.timeseries_integrity import dataset_lock, verify_checksums, write_checksums
 from sarpyx.utils.timeseries_membership import (
     pair_graph, plan_products_from_source, plan_sequence, plan_source_sequences,
 )
-from sarpyx.utils.timeseries_publication import PublicationOptions, publish, publish_shared_tile
+from sarpyx.utils.timeseries_publication import PublicationOptions, publish
 from sarpyx.utils.timeseries_shared import (
     allocate_sequence, create_shared_store, publish_slot,
     register_optional_array, write_optional_slot,
@@ -41,7 +41,20 @@ def fixture_grid(cell="123U_456R"):
 
 
 def grid_records(*cells):
-    return {cell: fixture_grid(cell).to_plan_record() for cell in cells}
+    return {cell: fixture_grid(cell) for cell in cells}
+
+
+def empty_pair_table(path):
+    schema = pa.schema([
+        ("series_id", pa.string()), ("major_tom_id", pa.string()),
+        ("modality_id", pa.string()), ("modality", pa.string()),
+        ("acquisition_mode", pa.string()), ("pair_name", pa.string()),
+        ("master_product_name", pa.string()), ("slave_product_name", pa.string()),
+        ("master_datetime", pa.timestamp("us", tz="UTC")),
+        ("slave_datetime", pa.timestamp("us", tz="UTC")),
+        ("relative_path", pa.string()),
+    ])
+    pq.write_table(pa.Table.from_pylist([], schema=schema), path)
 
 
 def frozen_plan_payload(*plans):
@@ -51,13 +64,11 @@ def frozen_plan_payload(*plans):
         "artifact": "global/MT_grid_10km_global_pixel_10m.parquet",
         "sha256": "38469aad684afd5fe94a2611625d7882545f670f7541b0f9130aa02afbeacb02",
         "license": "CC-BY-SA-4.0",
-        "registry_uri": "file:///fixture/registry.sqlite",
-        "registry_sha256": "a" * 64, "registry_bytes": 100,
-        "registry_manifest_uri": "file:///fixture/manifest.json",
     }
-    grids = {plan["cell_id"]: plan["grid"] for plan in plans}
+    grids = {plan["cell_id"]: fixture_grid(plan["cell_id"]).to_plan_record()
+             for plan in plans}
     return {
-        "schema_version": 3, "grid_provenance": provenance,
+        "schema_version": 3, "grid_source": provenance,
         "grids": grids,
         "plans": list(plans),
     }
@@ -78,8 +89,7 @@ def sequence(count, series="a", pairing="both"):
             "time": time,
         })
     return plan_sequence(products, series_id=series, modality_id=f"S1_{series}",
-                         cell_id="123U_456R", swath="IW1",
-                         grid=fixture_grid().to_plan_record(), pairing=pairing)
+                         cell_id="123U_456R", swath="IW1", pairing=pairing)
 
 
 @pytest.mark.parametrize("count", [1, 2, 3, 12, 17, 130])
@@ -166,17 +176,25 @@ def test_mixed_lengths_grow_shared_axes_without_moving_old_slots(tmp_path):
 
 
 @pytest.mark.parametrize("count", [1, 2, 17])
-def test_publication_indexes_reader_and_real_phase_requirement(tmp_path, count):
+def test_publication_indexes_reader_and_real_phase_requirement(tmp_path, monkeypatch, count):
     plan = sequence(count)
     dataset = tmp_path / "dataset"
     grid = fixture_grid()
-    membership = {"series_id": "a", "modality_id": "S1_a", "modality": "S1",
-                  "acquisition_mode": "IW", "membership_source": "database.parquet"}
-    source = tmp_path / "native.zarr"
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps(frozen_plan_payload(plan),
+                                    default=lambda value: value.isoformat()))
+    document = [("manifest.safe", ET.fromstring("<product><mission>S1A</mission></product>"))]
+    monkeypatch.setattr("sarpyx.utils.timeseries_publication.annotation_documents", lambda _: document)
+    monkeypatch.setattr("sarpyx.utils.timeseries_publication.processed_documents", lambda _: iter(document))
+    run = tmp_path / "run-acq"
+    source = run / "tiles/IW1/123U_456R.zarr"
     native(source)
     last = plan["products"][-1]["product_name"]
-    record = publish_shared_tile(source, dataset, plan=plan, kind="acquisition",
-                                 product_ids=[last], grid=grid, membership=membership)
+    result = publish(PublicationOptions(
+        tiles=run / "tiles", run_dir=run, dataset=dataset, kind="acquisition",
+        product=(Path(last),), sequence_plan=plan_path,
+    ))
+    record = next(row for row in result["assets"] if row["product_name"] == last)
     loaded = load_observation(dataset, record)
     assert loaded["step_index"] == count - 1
     assert loaded["data"]["gslc"].shape[1] == count
@@ -184,7 +202,8 @@ def test_publication_indexes_reader_and_real_phase_requirement(tmp_path, count):
     with pytest.raises(ValueError, match="selector"):
         load_observation(dataset, {**record, "step_index": count})
     if count > 1:
-        pair_source = tmp_path / "pair-native.zarr"
+        pair_run = tmp_path / "run-pair"
+        pair_source = pair_run / "tiles/IW1/123U_456R.zarr"
         group = native(pair_source, pair=True)
         edge = plan["edges"][-1]
         endpoints = [plan["products"][edge[k]]["product_name"]
@@ -193,26 +212,57 @@ def test_publication_indexes_reader_and_real_phase_requirement(tmp_path, count):
             group["bands"].create_array(
                 f"unwrapped_phase_{mode}_VV_01Jan2020_13Jan2020",
                 data=np.full((3, 4), value, np.float32))
-        pair_record = publish_shared_tile(pair_source, dataset, plan=plan, kind="pair",
-                                         product_ids=endpoints, grid=grid,
-                                         membership=membership)
+        pair_result = publish(PublicationOptions(
+            tiles=pair_run / "tiles", run_dir=pair_run, dataset=dataset,
+            kind="pair", product=tuple(Path(name) for name in endpoints),
+            sequence_plan=plan_path,
+        ))
+        pair_record = pair_result["assets"][0]
         pair_loaded = load_observation(dataset, pair_record)
         assert pair_loaded["edge_index"] == len(plan["edges"]) - 1
         np.testing.assert_array_equal(
             pair_loaded["data"]["unwrapped_phase_defo"][0, len(plan["edges"]) - 1, 3],
             np.full((3, 4), 2., np.float32))
-        broken = tmp_path / "missing-defo.zarr"
+        with dataset_lock(dataset):
+            write_checksums(dataset)
+        broken_run = tmp_path / "run-broken"
+        broken = broken_run / "tiles/IW1/123U_456R.zarr"
         native(broken, pair=True)["bands"].create_array(
             "unwrapped_phase_topo_VV_01Jan2020_13Jan2020",
             data=np.ones((3, 4), np.float32))
         with pytest.raises(ValueError, match="unwrapped"):
-            publish_shared_tile(broken, dataset, plan=plan, kind="pair",
-                                product_ids=endpoints, grid=grid, membership=membership)
+            publish(PublicationOptions(
+                tiles=broken_run / "tiles", run_dir=broken_run, dataset=dataset,
+                kind="pair", product=tuple(Path(name) for name in endpoints),
+                sequence_plan=plan_path,
+            ))
         assert broken.exists()
+        assert (dataset / "checksums.sha256").exists()
+        assert verify_checksums(dataset) > 0
+        empty_run = tmp_path / "run-empty-signal"
+        empty = empty_run / "tiles/IW1/123U_456R.zarr"
+        empty_group = native(empty, pair=True)
+        empty_group["bands"]["coh_VV_01Jan2020_13Jan2020"][:] = np.nan
+        for mode in ("topo", "defo"):
+            empty_group["bands"].create_array(
+                f"unwrapped_phase_{mode}_VV_01Jan2020_13Jan2020",
+                data=np.zeros((3, 4), np.float32),
+                config={"write_empty_chunks": True},
+            )
+        with pytest.raises(ValueError, match="no valid IFG/coherence support"):
+            publish(PublicationOptions(
+                tiles=empty_run / "tiles", run_dir=empty_run, dataset=dataset,
+                kind="pair", product=tuple(Path(name) for name in endpoints),
+                sequence_plan=plan_path,
+            ))
+        assert empty.exists()
+        assert verify_checksums(dataset) > 0
     else:
         pair = zarr.open_group(dataset / "S1/pairs.zarr", mode="r")
         assert pair["interferogram"].shape == (1, 0, 4, 3, 4)
         assert not find_assets(dataset, "123U_456R", kind="pair")
+    with dataset_lock(dataset):
+        write_checksums(dataset)
     assert main(["verify-timeseries", str(dataset)]) == 0
     assert verify_checksums(dataset) > 0
 
@@ -226,25 +276,28 @@ def test_source_planning_accepts_mixed_lengths_and_task_subsets(tmp_path):
                          "datetime": product["time"]})
     database = tmp_path / "database.parquet"
     pq.write_table(pa.Table.from_pylist(rows), database)
-    plans = plan_source_sequences(database, modality_id="S1_a",
+    pairs = tmp_path / "pairs.parquet"
+    empty_pair_table(pairs)
+    plans = plan_source_sequences(database, pairs, modality_id="S1_a",
                                   grid=grid_records("cell-a", "cell-b", "cell-c"),
                                   swaths=["IW2"])
     assert [len(p["products"]) for p in plans] == [1, 2, 4]
     name = sequence(1)["products"][0]["product_name"]
     registry_cells = grid_records("cell-a", "cell-b", "cell-c")
-    subset = plan_products_from_source(database, [name], grid=registry_cells, swaths=["IW2"])
+    subset = plan_products_from_source(database, pairs, [name], grid=registry_cells, swaths=["IW2"])
     assert [len(p["products"]) for p in subset] == [1, 1, 1]
     assert all(not p["edges"] for p in subset)
     with pytest.raises(ValueError, match="no source memberships"):
-        plan_products_from_source(database, [name, "unknown"], grid=registry_cells)
+        plan_products_from_source(database, pairs, [name, "unknown"], grid=registry_cells)
     with pytest.raises(ValueError, match="distinct"):
-        plan_products_from_source(database, [name, name], grid=registry_cells)
+        plan_products_from_source(database, pairs, [name, name], grid=registry_cells)
     output = tmp_path / "plan.json"
     grid_registry = tmp_path / "registry.sqlite"
     write_fixture_registry(
         grid_registry, *(fixture_grid(cell) for cell in ("cell-a", "cell-b", "cell-c"))
     )
-    assert main(["plan-timeseries", "--database", str(database), "--product", name,
+    assert main(["plan-timeseries", "--database", str(database), "--pairs", str(pairs),
+                 "--product", name,
                  "--pairing", "adjacent", "--grid-registry", str(grid_registry),
                  "--output", str(output)]) == 0
     assert all(len(p["products"]) == 1 for p in json.loads(output.read_text())["plans"])
@@ -253,21 +306,6 @@ def test_source_planning_accepts_mixed_lengths_and_task_subsets(tmp_path):
 @pytest.mark.parametrize("count", [1, 2])
 def test_outer_publisher_accepts_small_sequences_and_cleans_only_after_success(tmp_path, monkeypatch, count):
     plan = sequence(count)
-    database, pairs = tmp_path / "source.parquet", tmp_path / "source-pairs.parquet"
-    pq.write_table(pa.Table.from_pylist([{
-        "major_tom_id": "123U_456R", "modality_id": "S1_a", "modality": "S1",
-        "acquisition_mode": "IW", "product_name": row["product_name"],
-        "datetime": row["time"],
-    } for row in plan["products"]]), database)
-    pair_schema = pa.schema([
-        *[(name, pa.string()) for name in (
-            "series_id", "major_tom_id", "modality_id", "modality",
-            "acquisition_mode", "pair_name", "master_product_name",
-            "slave_product_name", "relative_path")],
-        ("master_datetime", pa.timestamp("us", tz="UTC")),
-        ("slave_datetime", pa.timestamp("us", tz="UTC")),
-    ])
-    pq.write_table(pa.Table.from_pylist([], schema=pair_schema), pairs)
     plan_path = tmp_path / "plan.json"
     plan_path.write_text(json.dumps(frozen_plan_payload(plan),
                                     default=lambda t: t.isoformat()))
@@ -277,14 +315,18 @@ def test_outer_publisher_accepts_small_sequences_and_cleans_only_after_success(t
     run = tmp_path / "run-acq"
     source = run / "tiles/IW1/123U_456R.zarr"
     native(source)
-    options = dict(dataset=tmp_path / "dataset", database=database, pairs=pairs,
-                   sequence_plan=plan_path, run_id="small-sequence",
+    options = dict(dataset=tmp_path / "dataset",
+                   sequence_plan=plan_path,
                    required_cell=("123U_456R",))
     result = publish(PublicationOptions(
         tiles=run / "tiles", run_dir=run, kind="acquisition",
         product=(Path(plan["products"][0]["product_name"]),), **options))
     assert result["assets"][0]["step_index"] == 0
     assert not source.exists()
+    checksum_inventory = tmp_path / "dataset" / "checksums.sha256"
+    assert not checksum_inventory.exists()
+    with dataset_lock(tmp_path / "dataset"):
+        write_checksums(tmp_path / "dataset")
     if count == 2:
         run = tmp_path / "run-pair"
         source = run / "tiles/IW1/123U_456R.zarr"
@@ -297,6 +339,9 @@ def test_outer_publisher_accepts_small_sequences_and_cleans_only_after_success(t
             product=tuple(Path(p["product_name"]) for p in plan["products"]), **options))
         assert result["assets"][0]["edge_index"] == 0
         assert not source.exists()
+        assert not checksum_inventory.exists()
+    with dataset_lock(tmp_path / "dataset"):
+        write_checksums(tmp_path / "dataset")
     assert verify_checksums(tmp_path / "dataset") > 0
 
 
@@ -310,7 +355,7 @@ def test_dispatcher_generates_jobs_for_actual_sequences(tmp_path, count, expecte
         "major_tom_id": "123U_456R", "modality_id": "S1_a", "modality": "S1",
         "acquisition_mode": "IW", "product_name": p["product_name"], "datetime": p["time"],
     } for p in plan["products"]]), database)
-    pairs.touch()  # Dispatcher only passes this path; the fake jobs never run.
+    empty_pair_table(pairs)
     inputs = []
     for p in reversed(plan["products"]):
         source = tmp_path / (p["product_name"] + ".SAFE")

@@ -10,12 +10,48 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
-from sarpyx.cli import worldsar as worldsar_module
+from sarpyx.snapflow.gpt import create_gpt_operator as _create_gpt_operator
 from sarpyx.pipelines.single_product import s1_tops
 from sarpyx.snapflow import tiling_runtime as tiling_runtime_mod
+from sarpyx.snapflow.merge import merge_iq_into_pdec as _merge_iq_into_pdec
+from sarpyx.snapflow.preprocessing import (
+    run_sentinel_strip_pipeline, run_sentinel_tops_pipeline,
+)
 from sarpyx.snapflow.reports import create_merged_tile_database_from_groups, delete_swath_tile_databases
+from sarpyx.snapflow.runtime import PipelineContext, run_steps
+from sarpyx.snapflow.tiling import _resolve_tiling_wkt
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+merge_iq_into_pdec = _merge_iq_into_pdec
+
+
+def _sentinel_post_chain(
+    op, product_path, orbit_type="Sentinel Precise (Auto Download)",
+    orbit_continue_on_fail=False, sentinel_tc_source_band=None,
+    sentinel_subap_decompositions=None,
+):
+    context = PipelineContext(
+        product_path, getattr(op, "prod_path", product_path), None, op, {},
+        {"merge_iq_into_pdec": merge_iq_into_pdec}, {},
+    )
+    run_steps(
+        context,
+        s1_tops.steps(
+            orbit_type=orbit_type,
+            orbit_continue_on_fail=orbit_continue_on_fail,
+            sentinel_tc_source_band=sentinel_tc_source_band,
+            sentinel_subap_decompositions=sentinel_subap_decompositions,
+        )[1:],
+    )
+    return op.prod_path
+
+
+def pipeline_sentinel(product_path, output_dir, is_TOPS=False, **kwargs):
+    implementation = run_sentinel_tops_pipeline if is_TOPS else run_sentinel_strip_pipeline
+    return implementation(
+        product_path, output_dir, create_operator=_create_gpt_operator,
+        merge_func=merge_iq_into_pdec, **kwargs,
+    )
 
 
 def _load_module_from_path(name: str, path: Path):
@@ -35,14 +71,6 @@ WKT_UTILS_MOD = _load_module_from_path("_wkt_utils_for_tests", REPO_ROOT / "sarp
 GPT = ENGINE_MOD.GPT
 update_dim_add_bands_from_data_dir = DIM_UPDATER_MOD.update_dim_add_bands_from_data_dir
 sentinel1_swath_wkt_extractor_safe = WKT_UTILS_MOD.sentinel1_swath_wkt_extractor_safe
-
-_apply_sentinel_orbit_file = worldsar_module._apply_sentinel_orbit_file
-_sentinel_post_chain = worldsar_module._sentinel_post_chain
-pipeline_sentinel = worldsar_module.pipeline_sentinel
-_resolve_tiling_wkt = worldsar_module._resolve_tiling_wkt
-_run_tops_swath_tiling = worldsar_module._run_tops_swath_tiling
-merge_iq_into_pdec = worldsar_module.merge_iq_into_pdec
-
 
 def _touch(path: Path, text: str = "placeholder") -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -215,20 +243,9 @@ def test_gpt_do_subaps_forwards_update_dim(tmp_path: Path, monkeypatch: pytest.M
 
 
 def test_worldsar_parser_accepts_sentinel_subaps_alias():
-    from sarpyx.cli.worldsar import create_parser
+    from sarpyx.cli.main import create_parser
 
-    args = create_parser().parse_args(
-        [
-            "--input",
-            "input.SAFE",
-            "--output",
-            "out",
-            "--sentinel-subaps",
-            "5",
-        ]
-    )
-
-    assert args.sentinel_subap_decompositions == [5]
+    assert "worldsar" not in create_parser().format_help()
 
 
 def test_sentinel_post_chain_fails_fast_before_merge_and_tc(tmp_path: Path):
@@ -240,16 +257,16 @@ def test_sentinel_post_chain_fails_fast_before_merge_and_tc(tmp_path: Path):
             self.do_subaps_kwargs: dict[str, object] | None = None
             self.tc_called = False
 
-        def ApplyOrbitFile(self, **_kwargs):
+        def apply_orbit_file(self, **_kwargs):
             return str(tmp_path / "orb.dim")
 
-        def Calibration(self, **_kwargs):
+        def calibration(self, **_kwargs):
             return str(tmp_path / "cal.dim")
 
-        def TopsarDerampDemod(self):
+        def topsar_deramp_demod(self):
             return str(tmp_path / "deramp.dim")
 
-        def Deburst(self):
+        def deburst(self):
             self.prod_path = tmp_path / "deb.dim"
             return str(self.prod_path)
 
@@ -259,7 +276,7 @@ def test_sentinel_post_chain_fails_fast_before_merge_and_tc(tmp_path: Path):
         def polarimetric_decomposition(self, **_kwargs):
             return None
 
-        def TerrainCorrection(self, **_kwargs):
+        def terrain_correction(self, **_kwargs):
             self.tc_called = True
             return str(tmp_path / "tc.dim")
 
@@ -291,19 +308,19 @@ def test_sentinel_post_chain_fails_fast_on_deburst_before_subaps(tmp_path: Path)
             self.do_subaps_called = False
             self.tc_called = False
 
-        def ApplyOrbitFile(self, **_kwargs):
+        def apply_orbit_file(self, **_kwargs):
             self.prod_path = tmp_path / "orb.dim"
             return str(self.prod_path)
 
-        def Calibration(self, **_kwargs):
+        def calibration(self, **_kwargs):
             self.prod_path = tmp_path / "cal.dim"
             return str(self.prod_path)
 
-        def TopsarDerampDemod(self):
+        def topsar_deramp_demod(self):
             self.prod_path = tmp_path / "deramp.dim"
             return str(self.prod_path)
 
-        def Deburst(self):
+        def deburst(self):
             return None
 
         def do_subaps(self, **_kwargs):
@@ -312,7 +329,7 @@ def test_sentinel_post_chain_fails_fast_on_deburst_before_subaps(tmp_path: Path)
         def polarimetric_decomposition(self, **_kwargs):
             return str(tmp_path / "pdec.dim")
 
-        def TerrainCorrection(self, **_kwargs):
+        def terrain_correction(self, **_kwargs):
             self.tc_called = True
             return str(tmp_path / "tc.dim")
 
@@ -344,11 +361,11 @@ def test_pipeline_sentinel_strip_uses_update_dim_false_and_real_pdec_path(
             self.prod_path = tmp_path / "input.dim"
             self.do_subaps_kwargs: dict[str, object] | None = None
 
-        def ApplyOrbitFile(self, **_kwargs):
+        def apply_orbit_file(self, **_kwargs):
             self.prod_path = tmp_path / "orb.dim"
             return str(self.prod_path)
 
-        def Calibration(self, **_kwargs):
+        def calibration(self, **_kwargs):
             self.prod_path = tmp_path / "cal.dim"
             return str(self.prod_path)
 
@@ -359,7 +376,7 @@ def test_pipeline_sentinel_strip_uses_update_dim_false_and_real_pdec_path(
             self.prod_path = tmp_path / "pdec.dim"
             return str(self.prod_path)
 
-        def TerrainCorrection(self, **_kwargs):
+        def terrain_correction(self, **_kwargs):
             self.prod_path = tmp_path / "tc.dim"
             return str(self.prod_path)
 
@@ -404,11 +421,11 @@ def test_pipeline_sentinel_strip_forwards_requested_subap_decomposition(
             self.prod_path = tmp_path / "input.dim"
             self.do_subaps_kwargs: dict[str, object] | None = None
 
-        def ApplyOrbitFile(self, **_kwargs):
+        def apply_orbit_file(self, **_kwargs):
             self.prod_path = tmp_path / "orb.dim"
             return str(self.prod_path)
 
-        def Calibration(self, **_kwargs):
+        def calibration(self, **_kwargs):
             self.prod_path = tmp_path / "cal.dim"
             return str(self.prod_path)
 
@@ -419,7 +436,7 @@ def test_pipeline_sentinel_strip_forwards_requested_subap_decomposition(
             self.prod_path = tmp_path / "pdec.dim"
             return str(self.prod_path)
 
-        def TerrainCorrection(self, **_kwargs):
+        def terrain_correction(self, **_kwargs):
             self.prod_path = tmp_path / "tc.dim"
             return str(self.prod_path)
 
@@ -460,16 +477,16 @@ def test_sentinel_post_chain_forwards_requested_subap_decomposition(tmp_path: Pa
             self.prod_path = tmp_path / "initial.dim"
             self.do_subaps_kwargs: dict[str, object] | None = None
 
-        def ApplyOrbitFile(self, **_kwargs):
+        def apply_orbit_file(self, **_kwargs):
             return str(tmp_path / "orb.dim")
 
-        def Calibration(self, **_kwargs):
+        def calibration(self, **_kwargs):
             return str(tmp_path / "cal.dim")
 
-        def TopsarDerampDemod(self):
+        def topsar_deramp_demod(self):
             return str(tmp_path / "deramp.dim")
 
-        def Deburst(self):
+        def deburst(self):
             self.prod_path = tmp_path / "deb.dim"
             return str(self.prod_path)
 
@@ -479,7 +496,7 @@ def test_sentinel_post_chain_forwards_requested_subap_decomposition(tmp_path: Pa
         def polarimetric_decomposition(self, **_kwargs):
             return str(tmp_path / "pdec.dim")
 
-        def TerrainCorrection(self, **_kwargs):
+        def terrain_correction(self, **_kwargs):
             self.prod_path = tmp_path / "tc.dim"
             return str(self.prod_path)
 
@@ -508,19 +525,19 @@ def test_sentinel_post_chain_continues_on_offline_orbit_download_failure(tmp_pat
             self.prod_path = tmp_path / "initial.dim"
             self.apply_orbit_kwargs: dict[str, object] | None = None
 
-        def ApplyOrbitFile(self, **kwargs):
+        def apply_orbit_file(self, **kwargs):
             self.apply_orbit_kwargs = kwargs
             return None
 
-        def Calibration(self, **_kwargs):
+        def calibration(self, **_kwargs):
             self.prod_path = tmp_path / "cal.dim"
             return str(self.prod_path)
 
-        def TopsarDerampDemod(self):
+        def topsar_deramp_demod(self):
             self.prod_path = tmp_path / "deramp.dim"
             return str(self.prod_path)
 
-        def Deburst(self):
+        def deburst(self):
             self.prod_path = tmp_path / "deb.dim"
             return str(self.prod_path)
 
@@ -531,7 +548,7 @@ def test_sentinel_post_chain_continues_on_offline_orbit_download_failure(tmp_pat
             self.prod_path = tmp_path / "pdec.dim"
             return str(self.prod_path)
 
-        def TerrainCorrection(self, **_kwargs):
+        def terrain_correction(self, **_kwargs):
             self.prod_path = tmp_path / "tc.dim"
             return str(self.prod_path)
 
@@ -565,10 +582,10 @@ def test_sentinel_post_chain_raises_on_nonrecoverable_orbit_failure(tmp_path: Pa
         def __init__(self):
             self.prod_path = tmp_path / "initial.dim"
 
-        def ApplyOrbitFile(self, **_kwargs):
+        def apply_orbit_file(self, **_kwargs):
             return None
 
-        def Calibration(self, **_kwargs):
+        def calibration(self, **_kwargs):
             raise AssertionError("Calibration should not be called")
 
         def last_error_summary(self):
@@ -586,12 +603,12 @@ def test_pipeline_sentinel_strip_forwards_orbit_settings(tmp_path: Path):
             self.prod_path = tmp_path / "input.dim"
             self.apply_orbit_kwargs: dict[str, object] | None = None
 
-        def ApplyOrbitFile(self, **kwargs):
+        def apply_orbit_file(self, **kwargs):
             self.apply_orbit_kwargs = kwargs
             self.prod_path = tmp_path / "orb.dim"
             return str(self.prod_path)
 
-        def Calibration(self, **_kwargs):
+        def calibration(self, **_kwargs):
             self.prod_path = tmp_path / "cal.dim"
             return str(self.prod_path)
 
@@ -602,7 +619,7 @@ def test_pipeline_sentinel_strip_forwards_orbit_settings(tmp_path: Path):
             self.prod_path = tmp_path / "pdec.dim"
             return str(self.prod_path)
 
-        def TerrainCorrection(self, **_kwargs):
+        def terrain_correction(self, **_kwargs):
             self.prod_path = tmp_path / "tc.dim"
             return str(self.prod_path)
 
@@ -641,7 +658,7 @@ def test_merge_iq_into_pdec_rejects_same_dim_product(tmp_path: Path):
     dim_path = _touch(tmp_path / "same.dim")
 
     with pytest.raises(ValueError, match="resolve to the same DIM product"):
-        merge_iq_into_pdec(
+        _merge_iq_into_pdec(
             src_dim=str(dim_path),
             pdec_dim=str(dim_path),
             is_tops=True,
@@ -719,189 +736,6 @@ def test_resolve_tiling_wkt_prefers_swath_dim_footprint_and_falls_back(tmp_path:
     assert _resolve_tiling_wkt("FULL_WKT", safe_dir, swath_product, "S1TOPS", swath="IW1") == "FULL_WKT"
     assert _resolve_tiling_wkt("FULL_WKT", safe_dir, swath_product, "S1TOPS") == "FULL_WKT"
     assert _resolve_tiling_wkt("FULL_WKT", safe_dir, swath_product, "S1STRIP", swath="IW1") == "FULL_WKT"
-
-
-def test_run_tops_swath_tiling_uses_swath_specific_wkt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    calls: list[tuple[str, Path]] = []
-    db_calls: list[tuple[tuple[str, ...], str, str | None, Path | None]] = []
-    merge_calls: list[tuple[tuple[tuple[str, ...], ...], Path, str]] = []
-    delete_calls: list[tuple[Path, tuple[str, ...], str]] = []
-    verify_calls: list[dict[str, object]] = []
-    swath_products = {
-        "IW1": _touch(tmp_path / "IW1.dim"),
-        "IW2": _touch(tmp_path / "IW2.dim"),
-    }
-
-    def fake_resolve(full_wkt, source_product, swath_product, product_mode, swath=None):
-        assert Path(source_product) == tmp_path / "source.SAFE"
-        assert product_mode == "S1TOPS"
-        assert swath in {"IW1", "IW2"}
-        return f"WKT::{Path(swath_product).stem}"
-
-    def fake_run_tiling(product_wkt, _grid_path, _source_product, intermediate_product, _cuts_outdir, _product_mode, **_kwargs):
-        calls.append((product_wkt, Path(intermediate_product)))
-        assert Path(_cuts_outdir) == tmp_path / "cuts" / "source.SAFE"
-        assert _kwargs["direct_cuts_dir"] is True
-        return {
-            "name": Path(intermediate_product).stem,
-            "cut_failed": False,
-            "report_path": _cuts_outdir / "cut_report.json",
-            "cuts_dir": _cuts_outdir,
-        }
-
-    def fake_validate_tile_group(_cuts_dir, tiling_result, swath_product, swath=None):
-        assert tiling_result is not None
-        return {
-            "name": Path(swath_product).stem,
-            "rows": [f"row::{swath}"],
-            "results": [{"status": "success"}],
-        }
-
-    def fake_run_db_indexing(validation_rows, name, swath=None, cuts_outdir=None):
-        db_calls.append((tuple(validation_rows), name, swath, Path(cuts_outdir) if cuts_outdir else None))
-
-    def fake_merge_database(validation_groups, output_db_folder, output_name):
-        merge_calls.append((tuple(tuple(group["rows"]) for group in validation_groups), Path(output_db_folder), output_name))
-
-    def fake_delete_swath_databases(output_db_folder, swaths, output_name):
-        delete_calls.append((Path(output_db_folder), tuple(swaths), output_name))
-
-    def fake_verify(product_wkt, _grid_path, cuts_outdir, intermediate, swath_wkts=None):
-        verify_calls.append(
-            {
-                "product_wkt": product_wkt,
-                "cuts_outdir": Path(cuts_outdir),
-                "intermediate_keys": sorted(intermediate),
-                "swath_wkts": dict(swath_wkts or {}),
-            }
-        )
-
-    monkeypatch.setattr(tiling_runtime_mod.config, "tiling", True)
-    monkeypatch.setattr(tiling_runtime_mod.config, "db_indexing", True)
-    monkeypatch.setattr(tiling_runtime_mod.config, "DB_DIR", None)
-    monkeypatch.setattr(tiling_runtime_mod, "_resolve_tiling_wkt", fake_resolve)
-    monkeypatch.setattr(tiling_runtime_mod, "_run_tiling", fake_run_tiling)
-    monkeypatch.setattr(tiling_runtime_mod, "validate_worldsar_zarr_tile_group", fake_validate_tile_group)
-    monkeypatch.setattr(tiling_runtime_mod, "_run_db_indexing", fake_run_db_indexing)
-    monkeypatch.setattr(tiling_runtime_mod, "create_merged_tile_database_from_groups", fake_merge_database)
-    monkeypatch.setattr(tiling_runtime_mod, "delete_swath_tile_databases", fake_delete_swath_databases)
-    monkeypatch.setattr(tiling_runtime_mod, "_verify_tops_tile_coverage", fake_verify)
-    monkeypatch.setattr(tiling_runtime_mod, "_write_h5_validation_report_pdf", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(tiling_runtime_mod, "_write_tiling_manifest", lambda *_args, **_kwargs: None)
-
-    _run_tops_swath_tiling(
-        product_wkt="FULL_WKT",
-        official_cells={"cell-a": {"fixture": True}},
-        product_path=tmp_path / "source.SAFE",
-        intermediate=swath_products,
-        cuts_outdir=tmp_path / "cuts",
-        product_mode="S1TOPS",
-        gpt_kwargs={"gpt_memory": None, "gpt_parallelism": None, "gpt_timeout": None},
-    )
-
-    assert calls == [
-        ("WKT::IW1", swath_products["IW1"]),
-        ("WKT::IW2", swath_products["IW2"]),
-    ]
-    assert db_calls == [
-        (("row::IW1",), "IW1", "IW1", tmp_path / "cuts" / "source.SAFE"),
-        (("row::IW2",), "IW2", "IW2", tmp_path / "cuts" / "source.SAFE"),
-    ]
-    assert merge_calls == [
-        ((("row::IW1",), ("row::IW2",)), tmp_path / "cuts" / "_db", "source.SAFE"),
-    ]
-    assert delete_calls == [
-        (tmp_path / "cuts" / "_db", ("IW1", "IW2"), "source.SAFE"),
-    ]
-    assert verify_calls == []
-
-
-def test_run_tops_swath_tiling_validates_existing_tiles_when_tiling_disabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    validate_calls: list[tuple[Path, Path, str | None, dict | None]] = []
-    db_calls: list[tuple[tuple[str, ...], str, str | None, Path | None]] = []
-    merge_calls: list[tuple[tuple[tuple[str, ...], ...], Path, str]] = []
-    delete_calls: list[tuple[Path, tuple[str, ...], str]] = []
-    swath_products = {
-        "IW1": _touch(tmp_path / "IW1.dim"),
-        "IW2": _touch(tmp_path / "IW2.dim"),
-    }
-
-    def fake_validate_tile_group(cuts_dir, swath_product, swath=None, tiling_result=None):
-        validate_calls.append((Path(cuts_dir), Path(swath_product), swath, tiling_result))
-        return {
-            "name": Path(swath_product).stem,
-            "rows": [f"row::{swath}"],
-            "results": [{"status": "success"}],
-        }
-
-    def fake_run_db_indexing(validation_rows, name, swath=None, cuts_outdir=None):
-        db_calls.append((tuple(validation_rows), name, swath, Path(cuts_outdir) if cuts_outdir else None))
-
-    def fake_merge_database(validation_groups, output_db_folder, output_name):
-        merge_calls.append((tuple(tuple(group["rows"]) for group in validation_groups), Path(output_db_folder), output_name))
-
-    def fake_delete_swath_databases(output_db_folder, swaths, output_name):
-        delete_calls.append((Path(output_db_folder), tuple(swaths), output_name))
-
-    monkeypatch.setattr(tiling_runtime_mod.config, "tiling", False)
-    monkeypatch.setattr(tiling_runtime_mod.config, "db_indexing", True)
-    monkeypatch.setattr(tiling_runtime_mod.config, "DB_DIR", None)
-    monkeypatch.setattr(tiling_runtime_mod, "_resolve_tiling_wkt", lambda full_wkt, *_args, **_kwargs: full_wkt)
-    monkeypatch.setattr(tiling_runtime_mod, "_validate_tile_group", fake_validate_tile_group)
-    monkeypatch.setattr(tiling_runtime_mod, "_run_db_indexing", fake_run_db_indexing)
-    monkeypatch.setattr(tiling_runtime_mod, "create_merged_tile_database_from_groups", fake_merge_database)
-    monkeypatch.setattr(tiling_runtime_mod, "delete_swath_tile_databases", fake_delete_swath_databases)
-    monkeypatch.setattr(tiling_runtime_mod, "_write_h5_validation_report_pdf", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(
-        tiling_runtime_mod,
-        "_run_tiling",
-        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("_run_tiling should not be called when tiling is disabled")),
-    )
-
-    _run_tops_swath_tiling(
-        product_wkt="FULL_WKT",
-        official_cells={"cell-a": {"fixture": True}},
-        product_path=tmp_path / "source.SAFE",
-        intermediate=swath_products,
-        cuts_outdir=tmp_path / "cuts",
-        product_mode="S1TOPS",
-        gpt_kwargs={"gpt_memory": None, "gpt_parallelism": None, "gpt_timeout": None},
-    )
-
-    assert validate_calls == [
-            (
-                tmp_path / "cuts" / "source.SAFE",
-                swath_products["IW1"],
-                "IW1",
-                {
-                    "pre_tc_wkt": "FULL_WKT",
-                    "post_tc_wkt": "FULL_WKT",
-                    "source_wkt": "FULL_WKT",
-                    "report_source_wkt": "FULL_WKT",
-                },
-            ),
-            (
-                tmp_path / "cuts" / "source.SAFE",
-                swath_products["IW2"],
-                "IW2",
-                {
-                    "pre_tc_wkt": "FULL_WKT",
-                    "post_tc_wkt": "FULL_WKT",
-                    "source_wkt": "FULL_WKT",
-                    "report_source_wkt": "FULL_WKT",
-                },
-            ),
-        ]
-    assert db_calls == [
-        (("row::IW1",), "IW1", "IW1", tmp_path / "cuts" / "source.SAFE"),
-        (("row::IW2",), "IW2", "IW2", tmp_path / "cuts" / "source.SAFE"),
-    ]
-    assert merge_calls == [
-        ((("row::IW1",), ("row::IW2",)), tmp_path / "cuts" / "_db", "source.SAFE"),
-    ]
-    assert delete_calls == [
-        (tmp_path / "cuts" / "_db", ("IW1", "IW2"), "source.SAFE"),
-    ]
 
 
 def test_tiling_step_derives_wkt_when_metadata_has_no_product_wkt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -1046,46 +880,6 @@ def test_merged_tops_database_uses_product_parquet_and_deletes_swath_files(tmp_p
     assert pd.read_parquet(merged_file)["swath"].tolist() == ["IW1", "IW2", "IW3"]
 
 
-def test_run_tops_swath_tiling_raises_on_validation_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    swath_products = {"IW1": _touch(tmp_path / "IW1.dim")}
-
-    def fake_run_tiling(*_args, **_kwargs):
-        return {
-            "name": "IW1",
-            "cut_failed": False,
-            "report_path": tmp_path / "cuts" / "cut_report.json",
-            "cuts_dir": tmp_path / "cuts" / "IW1" / "IW1",
-            "expected_tiles": ["tile-a"],
-            "actual_tiles": ["tile-a"],
-        }
-
-    def fake_validate_tile_group(*_args, **_kwargs):
-        return {
-            "name": "IW1",
-            "rows": [{"ID": "tile-a"}],
-            "results": [{"status": "failed"}],
-        }
-
-    monkeypatch.setattr(tiling_runtime_mod.config, "tiling", True)
-    monkeypatch.setattr(tiling_runtime_mod, "_resolve_tiling_wkt", lambda full_wkt, *_args, **_kwargs: full_wkt)
-    monkeypatch.setattr(tiling_runtime_mod, "_run_tiling", fake_run_tiling)
-    monkeypatch.setattr(tiling_runtime_mod, "validate_worldsar_zarr_tile_group", fake_validate_tile_group)
-    monkeypatch.setattr(tiling_runtime_mod, "_run_db_indexing", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(tiling_runtime_mod, "_write_h5_validation_report_pdf", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(tiling_runtime_mod, "_write_tiling_manifest", lambda *_args, **_kwargs: None)
-
-    with pytest.raises(RuntimeError, match="ZARR validation failed; report:"):
-        _run_tops_swath_tiling(
-            product_wkt="FULL_WKT",
-            official_cells={"cell-a": {"fixture": True}},
-            product_path=tmp_path / "source.SAFE",
-            intermediate=swath_products,
-            cuts_outdir=tmp_path / "cuts",
-            product_mode="S1TOPS",
-            gpt_kwargs={"gpt_memory": None, "gpt_parallelism": None, "gpt_timeout": None},
-        )
-
-
 def test_pipeline_sentinel_tops_raises_when_split_output_is_missing(tmp_path: Path):
     class FakeBaseOp:
         def __init__(self):
@@ -1096,7 +890,7 @@ def test_pipeline_sentinel_tops_raises_when_split_output_is_missing(tmp_path: Pa
             self.outdir = outdir
             self.prod_path = tmp_path / "input.dim"
 
-        def TopsarSplit(self, **_kwargs):
+        def topsar_split(self, **_kwargs):
             return str(self.outdir / "missing_split.dim")
 
         def last_error_summary(self):
@@ -1133,7 +927,7 @@ def test_pipeline_sentinel_tops_can_limit_swath_and_burst(tmp_path: Path):
             self.outdir = outdir
             self.prod_path = tmp_path / "input.dim"
 
-        def TopsarSplit(self, **kwargs):
+        def topsar_split(self, **kwargs):
             split_calls.append((self.outdir, kwargs))
             split_path = self.outdir / "split.dim"
             split_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1141,19 +935,19 @@ def test_pipeline_sentinel_tops_can_limit_swath_and_burst(tmp_path: Path):
             self.prod_path = split_path
             return str(split_path)
 
-        def ApplyOrbitFile(self, **_kwargs):
+        def apply_orbit_file(self, **_kwargs):
             self.prod_path = self.outdir / "orb.dim"
             return str(self.prod_path)
 
-        def Calibration(self, **_kwargs):
+        def calibration(self, **_kwargs):
             self.prod_path = self.outdir / "cal.dim"
             return str(self.prod_path)
 
-        def TopsarDerampDemod(self):
+        def topsar_deramp_demod(self):
             self.prod_path = self.outdir / "deramp.dim"
             return str(self.prod_path)
 
-        def Deburst(self):
+        def deburst(self):
             self.prod_path = self.outdir / "deb.dim"
             return str(self.prod_path)
 
@@ -1165,7 +959,7 @@ def test_pipeline_sentinel_tops_can_limit_swath_and_burst(tmp_path: Path):
             self.prod_path = self.outdir / "pdec.dim"
             return str(self.prod_path)
 
-        def TerrainCorrection(self, **_kwargs):
+        def terrain_correction(self, **_kwargs):
             self.prod_path = self.outdir / "tc.dim"
             return str(self.prod_path)
 
@@ -1218,7 +1012,7 @@ def test_pipeline_sentinel_tops_uses_recipe_swath_and_burst_defaults(tmp_path: P
             self.outdir = outdir
             self.prod_path = tmp_path / "input.dim"
 
-        def TopsarSplit(self, **kwargs):
+        def topsar_split(self, **kwargs):
             split_calls.append((self.outdir, kwargs))
             split_path = self.outdir / "split.dim"
             split_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1226,19 +1020,19 @@ def test_pipeline_sentinel_tops_uses_recipe_swath_and_burst_defaults(tmp_path: P
             self.prod_path = split_path
             return str(split_path)
 
-        def ApplyOrbitFile(self, **_kwargs):
+        def apply_orbit_file(self, **_kwargs):
             self.prod_path = self.outdir / "orb.dim"
             return str(self.prod_path)
 
-        def Calibration(self, **_kwargs):
+        def calibration(self, **_kwargs):
             self.prod_path = self.outdir / "cal.dim"
             return str(self.prod_path)
 
-        def TopsarDerampDemod(self):
+        def topsar_deramp_demod(self):
             self.prod_path = self.outdir / "deramp.dim"
             return str(self.prod_path)
 
-        def Deburst(self):
+        def deburst(self):
             self.prod_path = self.outdir / "deb.dim"
             return str(self.prod_path)
 
@@ -1249,7 +1043,7 @@ def test_pipeline_sentinel_tops_uses_recipe_swath_and_burst_defaults(tmp_path: P
             self.prod_path = self.outdir / "pdec.dim"
             return str(self.prod_path)
 
-        def TerrainCorrection(self, **_kwargs):
+        def terrain_correction(self, **_kwargs):
             self.prod_path = self.outdir / "tc.dim"
             return str(self.prod_path)
 

@@ -21,14 +21,14 @@ SUBAP_IQ_RE = re.compile(
 )
 
 
-def rectangle_epsg(rectangle: dict) -> int:
-    return int(str(rectangle["BL"]["properties"]["epsg"]).split(":")[-1])
+def cell_epsg(cell) -> int:
+    return cell.epsg
 
 
-def group_rectangles_by_epsg(rectangles: list[dict]) -> dict[int, list[dict]]:
-    grouped: dict[int, list[dict]] = {}
-    for rectangle in rectangles:
-        grouped.setdefault(rectangle_epsg(rectangle), []).append(rectangle)
+def group_cells_by_epsg(cells) -> dict[int, list]:
+    grouped: dict[int, list] = {}
+    for cell in cells:
+        grouped.setdefault(cell_epsg(cell), []).append(cell)
     return dict(sorted(grouped.items()))
 
 

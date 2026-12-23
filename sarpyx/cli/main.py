@@ -7,32 +7,27 @@ import sys
 
 from sarpyx.cli.pipeline import add_pipeline_arguments
 from sarpyx.cli.pipeline import run as run_pipeline
+from sarpyx.cli.convert import add_h5_to_zarr_arguments, convert_h5_to_zarr
 from sarpyx.cli.timeseries import (
     add_planning_arguments, add_publication_arguments,
     add_verification_arguments, run_planning, run_publication,
     run_verification,
 )
-from sarpyx.snapflow.parser import add_worldsar_arguments
-
-
-def run_worldsar(args):
-    from sarpyx.snapflow.runner import run
-
-    return run(args)
-
-
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sarpyx")
     parser.add_argument("--version", action="store_true", help="Show sarpyx version and exit.")
     subparsers = parser.add_subparsers(dest="command", metavar="<command>")
 
-    worldsar = subparsers.add_parser("worldsar", help="Run the WorldSAR processing pipeline.")
-    add_worldsar_arguments(worldsar)
-    worldsar.set_defaults(func=run_worldsar)
-
     pipeline = subparsers.add_parser("pipeline", help="Run an explicit pipeline recipe.")
     add_pipeline_arguments(pipeline)
     pipeline.set_defaults(func=run_pipeline)
+
+    convert = subparsers.add_parser(
+        "convert-h5-to-zarr",
+        help="Convert one existing WorldSAR HDF5 tile to Zarr.",
+    )
+    add_h5_to_zarr_arguments(convert)
+    convert.set_defaults(func=convert_h5_to_zarr)
 
     publication = subparsers.add_parser(
         "publish-timeseries", help="Publish validated WorldSAR tiles, metadata and indexes.")
@@ -40,7 +35,7 @@ def create_parser() -> argparse.ArgumentParser:
     publication.set_defaults(func=run_publication)
 
     planning = subparsers.add_parser(
-        "plan-timeseries", help="Resolve fixed-12 source memberships before workers launch.")
+        "plan-timeseries", help="Resolve variable-length source sequences before workers launch.")
     add_planning_arguments(planning)
     planning.set_defaults(func=run_planning)
 

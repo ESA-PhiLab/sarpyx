@@ -4,10 +4,7 @@ Consumes validated native tiles. Does not change sampling or feature computation
 """
 from __future__ import annotations
 
-import hashlib
-import json
 import re
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -78,20 +75,6 @@ def pair_source_bands(names):
     return selected
 
 
-def fingerprint(value, arrays=None):
-    digest = hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode())
-    for name, data in sorted((arrays or {}).items()):
-        data = np.ascontiguousarray(data)
-        digest.update(name.encode())
-        digest.update(str((data.shape, data.dtype.str)).encode())
-        digest.update(data.tobytes())
-    return digest.hexdigest()[:24]
-
-
-def relative_asset(target: Path, dataset: Path) -> str:
-    return target.relative_to(dataset).as_posix()
-
-
 def sensing_time_ns(identity, fallback=None):
     match = re.search(r"(?:^|_)(\d{8}T\d{6})(?:_|$)", identity)
     if match:
@@ -103,50 +86,6 @@ def sensing_time_ns(identity, fallback=None):
         value = value.tz_localize("UTC") if value.tzinfo is None else value.tz_convert("UTC")
         return value.value
     raise ValueError(f"No sensing time for {identity}")
-
-
-def write_store(target, attrs, fields):
-    """Idempotent immutable store; stage beside target, then rename."""
-    target = Path(target)
-    if target.exists():
-        existing = zarr.open_group(str(target), mode="r")
-        if dict(existing.attrs) != attrs:
-            raise ValueError(f"Conflicting existing asset: {target}")
-        for name, (data, dims, field_attrs) in fields.items():
-            array = existing[name]
-            equal = (np.array_equal(array[:], data, equal_nan=True)
-                     if data.dtype.kind in "fc" else np.array_equal(array[:], data))
-            if (not equal or tuple(array.metadata.dimension_names) != tuple(dims)
-                    or dict(array.attrs) != field_attrs):
-                raise ValueError(f"Conflicting or corrupted existing field: {target}/{name}")
-        return
-    target.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".writing-", dir=target.parent) as temp:
-        stage = Path(temp) / target.name
-        group = zarr.create_group(str(stage), zarr_format=3)
-        group.attrs.update(attrs)
-        for name, (data, dims, field_attrs) in fields.items():
-            parent, _, leaf = name.rpartition("/")
-            owner = group.require_group(parent) if parent else group
-            chunks = tuple(1 if dim not in {"x", "y"} else min(128, size)
-                           for dim, size in zip(dims, data.shape))
-            array = owner.create_array(
-                leaf, data=data, chunks=chunks or "auto",
-                dimension_names=dims, config={"write_empty_chunks": True},
-            )
-            array.attrs.update(field_attrs)
-        # Read every field back before deleting any corresponding native tile.
-        for name, (data, _, _) in fields.items():
-            actual = group[name][...]
-            equal = np.array_equal(actual, data, equal_nan=True) if data.dtype.kind in "fc" else np.array_equal(actual, data)
-            if not equal:
-                raise ValueError(f"Write verification failed: {name}")
-        try:
-            stage.rename(target)
-        except OSError:
-            if not target.exists():
-                raise
-            write_store(target, attrs, fields)
 
 
 def _pol(name):
@@ -342,22 +281,12 @@ def load_observation(dataset, asset_record):
     group = zarr.open_group(str(_safe_dataset_path(dataset, uri)), mode="r",
                             use_consolidated=True)
     cell = str(record.get("cell_id", ""))
-    frozen_grid = group.attrs.get("grid_records", {}).get(cell)
-    if not isinstance(frozen_grid, dict):
-        raise ValueError(f"Index cell identity {cell} has no official grid record in store")
-    provenance = group.attrs.get("grid_provenance") or {}
-    from sarpyx.utils.timeseries_grid import GRID_REVISION, GRID_SHA256
+    from sarpyx.utils.timeseries_grid import read_dataset_grid
 
-    expected_transform = json.loads(record.get("grid_transform_gdal") or "null")
-    if (record.get("grid_source_identity") != frozen_grid.get("source_identity")
-            or int(record.get("grid_epsg", -1)) != int(frozen_grid.get("epsg", -2))
-            or int(record.get("grid_height", -1)) != int(frozen_grid.get("height", -2))
-            or int(record.get("grid_width", -1)) != int(frozen_grid.get("width", -2))
-            or expected_transform != frozen_grid.get("transform_gdal")
-            or record.get("grid_revision") != GRID_REVISION
-            or provenance.get("revision") != GRID_REVISION
-            or provenance.get("sha256") != GRID_SHA256):
-        raise ValueError("Index official grid identity disagrees with shared store")
+    _, official_cells = read_dataset_grid(dataset / "official-grid.json")
+    grid = official_cells.get(cell)
+    if grid is None:
+        raise ValueError(f"Index cell identity {cell} has no official dataset grid")
     sequence = record.get("sequence_index")
     kind = record.get("kind")
     slot = record.get("step_index") if kind == "acquisition" else record.get("edge_index")
@@ -365,8 +294,8 @@ def load_observation(dataset, asset_record):
             or not 0 <= int(sequence) < group["cell_id"].shape[0]):
         raise ValueError("Invalid selector for indexed acquisition/pair")
     sequence, slot = int(sequence), int(slot)
-    x0, dx, rx, y0, ry, dy = expected_transform
-    if (int(group["epsg"][sequence]) != int(frozen_grid["epsg"])
+    x0, dx, rx, y0, ry, dy = grid.transform
+    if (int(group["epsg"][sequence]) != grid.epsg
             or not np.array_equal(
                 group["transform"][sequence, :], (dx, rx, x0, ry, dy, y0),
             )):
@@ -455,7 +384,8 @@ def load_observation(dataset, asset_record):
     }
 
 
-def find_assets(dataset, cell_id, *, kind=None, swath=None, series_id=None, modality="S1"):
+def find_assets(dataset, cell_id=None, *, kind=None, swath=None, series_id=None,
+                observation_id=None, modality="S1"):
     """Query the two top-level indexes without copying arrays."""
     import pyarrow.dataset as ds
 
@@ -463,14 +393,15 @@ def find_assets(dataset, cell_id, *, kind=None, swath=None, series_id=None, moda
              if (Path(dataset) / name).exists()]
     if not paths:
         return []
-    predicate = ds.field("cell_id") == cell_id
-    if kind is not None:
-        predicate &= ds.field("kind") == kind
-    if swath is not None:
-        predicate &= ds.field("swath") == swath
-    if series_id is not None:
-        predicate &= ds.field("series_id") == str(series_id)
-    predicate &= ds.field("modality") == modality
+    predicate = None if cell_id is None else ds.field("cell_id") == cell_id
+    for field, value in (
+        ("kind", kind), ("swath", swath), ("series_id", series_id),
+        ("observation_id", observation_id), ("modality", modality),
+    ):
+        if value is None:
+            continue
+        item = ds.field(field) == (str(value) if field == "series_id" else value)
+        predicate = item if predicate is None else predicate & item
     table = ds.dataset(paths, format="parquet").to_table(filter=predicate)
     # Two observation batches can reference the same immutable asset.
     unique = {}
@@ -481,5 +412,5 @@ def find_assets(dataset, cell_id, *, kind=None, swath=None, series_id=None, moda
     return sorted(unique.values(), key=lambda row: (
         row.get("step_index") if row.get("step_index") is not None else
         row.get("edge_index") if row.get("edge_index") is not None else -1,
-        row["observation_id"], row["swath"], row["asset_id"],
+        row["observation_id"], row["swath"],
     ))
