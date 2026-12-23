@@ -4,7 +4,11 @@ from pathlib import Path
 
 import pytest
 
-from sarpyx.cli import worldsar
+from sarpyx.snapflow.product import (
+    _resolve_terrasar_product_xml, _terrasar_product_variant,
+    infer_product_mode, resolve_product_wkt,
+)
+from sarpyx.snapflow.preprocessing import run_tsx_csg_pipeline
 from sarpyx.utils.wkt_utils import terrasar_wkt_extractor
 
 
@@ -83,8 +87,8 @@ def test_resolve_terrasar_directory_to_scene_corner_xml(tmp_path: Path) -> None:
     (product_dir / "notes.xml").write_text("<product />", encoding="utf-8")
     metadata_xml = _write_tsx_xml(product_dir / "metadata.xml")
 
-    assert worldsar._resolve_terrasar_product_xml(product_dir) == metadata_xml
-    assert worldsar._resolve_terrasar_product_xml(metadata_xml) == metadata_xml
+    assert _resolve_terrasar_product_xml(product_dir) == metadata_xml
+    assert _resolve_terrasar_product_xml(metadata_xml) == metadata_xml
 
 
 def test_resolve_terrasar_directory_rejects_ambiguous_xml(tmp_path: Path) -> None:
@@ -94,7 +98,7 @@ def test_resolve_terrasar_directory_rejects_ambiguous_xml(tmp_path: Path) -> Non
     _write_tsx_xml(product_dir / "metadata-b.xml", lon_offset=1.0)
 
     with pytest.raises(ValueError, match="Multiple TerraSAR-X/TanDEM-X metadata XML"):
-        worldsar._resolve_terrasar_product_xml(product_dir)
+        _resolve_terrasar_product_xml(product_dir)
 
 
 def test_resolve_terrasar_zip_extracts_and_resolves_xml(tmp_path: Path) -> None:
@@ -112,7 +116,7 @@ def test_resolve_terrasar_zip_extracts_and_resolves_xml(tmp_path: Path) -> None:
 """,
         )
 
-    resolved = worldsar._resolve_terrasar_product_xml(archive_path)
+    resolved = _resolve_terrasar_product_xml(archive_path)
 
     assert resolved.name == "metadata.xml"
     assert resolved.exists()
@@ -139,7 +143,7 @@ def test_resolve_terrasar_sip_zip_extracts_nested_product_zip(tmp_path: Path) ->
         archive.writestr("TSX_OPER_SAR_TEST.MD.XML", "<metadata />")
         archive.write(inner_zip_path, arcname="TSX_OPER_SAR_TEST.ZIP")
 
-    resolved = worldsar._resolve_terrasar_product_xml(sip_zip_path)
+    resolved = _resolve_terrasar_product_xml(sip_zip_path)
 
     assert resolved.name == "TSX1_SAR_PRODUCT.xml"
     assert resolved.exists()
@@ -158,7 +162,7 @@ def test_resolve_product_wkt_uses_product_wkt_env(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setenv("PRODUCT_WKT", " POLYGON((1 1, 2 1, 2 2, 1 1)) ")
     args = Namespace(product_wkt=None)
 
-    assert worldsar._resolve_product_wkt(args, tmp_path / "CSG_PRODUCT", "CSG") == (
+    assert resolve_product_wkt(args, tmp_path / "CSG_PRODUCT", "CSG") == (
         "POLYGON((1 1, 2 1, 2 2, 1 1))"
     )
 
@@ -169,7 +173,7 @@ def test_resolve_product_wkt_auto_extracts_tsx_directory(tmp_path: Path) -> None
     _write_tsx_xml(product_dir / "metadata.xml")
     args = Namespace(product_wkt=None)
 
-    assert worldsar._resolve_product_wkt(args, product_dir, "TSX") == (
+    assert resolve_product_wkt(args, product_dir, "TSX") == (
         "POLYGON((13.0 52.0, 13.1 52.0, 13.1 52.1, 13.0 52.1, 13.0 52.0))"
     )
 
@@ -185,7 +189,7 @@ def test_infer_product_mode_uses_terrasar_metadata_for_neutral_directory(tmp_pat
         imaging_mode="SM",
     )
 
-    assert worldsar.infer_product_mode(product_dir) == "TSX"
+    assert infer_product_mode(product_dir) == "TSX"
 
 
 def test_pipeline_tsx_csg_passes_resolved_xml_to_gpt(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -197,11 +201,11 @@ def test_pipeline_tsx_csg_passes_resolved_xml_to_gpt(monkeypatch: pytest.MonkeyP
     class FakeOp:
         prod_path = tmp_path / "TDX1_CAL_TC.dim"
 
-        def Calibration(self, output_complex: bool = False):
+        def calibration(self, output_complex: bool = False):
             captured["calibration_output_complex"] = output_complex
             return tmp_path / "TDX1_CAL.dim"
 
-        def TerrainCorrection(self, **kwargs):
+        def terrain_correction(self, **kwargs):
             captured["terrain_correction_kwargs"] = kwargs
             return self.prod_path
 
@@ -211,9 +215,9 @@ def test_pipeline_tsx_csg_passes_resolved_xml_to_gpt(monkeypatch: pytest.MonkeyP
         captured["output_format"] = output_format
         return FakeOp()
 
-    monkeypatch.setitem(worldsar.pipeline_tsx_csg.__globals__, "_create_gpt_operator", fake_create_gpt_operator)
+    monkeypatch.setattr("sarpyx.snapflow.preprocessing.create_gpt_operator", fake_create_gpt_operator)
 
-    assert worldsar.pipeline_tsx_csg(product_dir, tmp_path / "out") == FakeOp.prod_path
+    assert run_tsx_csg_pipeline(product_dir, tmp_path / "out", create_operator=fake_create_gpt_operator) == FakeOp.prod_path
     assert captured["product_path"] == metadata_xml
     assert captured["output_format"] == "BEAM-DIMAP"
     assert captured["calibration_output_complex"] is True
@@ -233,10 +237,10 @@ def test_pipeline_tsx_eec_uses_write_without_calibration(monkeypatch: pytest.Mon
             captured["write_kwargs"] = kwargs
             return self.prod_path
 
-        def Calibration(self, output_complex: bool = False):
+        def calibration(self, output_complex: bool = False):
             raise AssertionError("EEC products should not run Calibration")
 
-        def TerrainCorrection(self, **kwargs):
+        def terrain_correction(self, **kwargs):
             raise AssertionError("EEC products should not run TerrainCorrection")
 
     def fake_create_gpt_operator(product_path, output_dir, output_format, *args, **kwargs):
@@ -245,9 +249,9 @@ def test_pipeline_tsx_eec_uses_write_without_calibration(monkeypatch: pytest.Mon
         captured["output_format"] = output_format
         return FakeOp()
 
-    monkeypatch.setitem(worldsar.pipeline_tsx_csg.__globals__, "_create_gpt_operator", fake_create_gpt_operator)
+    monkeypatch.setattr("sarpyx.snapflow.preprocessing.create_gpt_operator", fake_create_gpt_operator)
 
-    assert worldsar.pipeline_tsx_csg(product_dir, tmp_path / "out") == FakeOp.prod_path
+    assert run_tsx_csg_pipeline(product_dir, tmp_path / "out", create_operator=fake_create_gpt_operator) == FakeOp.prod_path
     assert captured["product_path"] == metadata_xml
     assert captured["output_format"] == "BEAM-DIMAP"
     assert captured["write_kwargs"]["format_name"] == "BEAM-DIMAP"
@@ -278,20 +282,20 @@ def test_pipeline_tsx_geocoded_variant_from_product_type_uses_write(
             captured["write_kwargs"] = kwargs
             return self.prod_path
 
-        def Calibration(self, output_complex: bool = False):
+        def calibration(self, output_complex: bool = False):
             raise AssertionError("geocoded products should not run Calibration")
 
-        def TerrainCorrection(self, **kwargs):
+        def terrain_correction(self, **kwargs):
             raise AssertionError("geocoded products should not run TerrainCorrection")
 
     def fake_create_gpt_operator(product_path, output_dir, output_format, *args, **kwargs):
         captured["product_path"] = Path(product_path)
         return FakeOp()
 
-    monkeypatch.setitem(worldsar.pipeline_tsx_csg.__globals__, "_create_gpt_operator", fake_create_gpt_operator)
+    monkeypatch.setattr("sarpyx.snapflow.preprocessing.create_gpt_operator", fake_create_gpt_operator)
 
-    assert worldsar._terrasar_product_variant(metadata_xml) == "GEC"
-    assert worldsar.pipeline_tsx_csg(product_dir, tmp_path / "out") == FakeOp.prod_path
+    assert _terrasar_product_variant(metadata_xml) == "GEC"
+    assert run_tsx_csg_pipeline(product_dir, tmp_path / "out", create_operator=fake_create_gpt_operator) == FakeOp.prod_path
     assert captured["product_path"] == metadata_xml
     assert captured["write_kwargs"]["format_name"] == "BEAM-DIMAP"
 
@@ -326,11 +330,11 @@ def test_pipeline_tsx_variant_controls_calibration_complexity(
     class FakeOp:
         prod_path = tmp_path / "TSX_TC.dim"
 
-        def Calibration(self, output_complex: bool = False):
+        def calibration(self, output_complex: bool = False):
             captured["calibration_output_complex"] = output_complex
             return tmp_path / "TSX_CAL.dim"
 
-        def TerrainCorrection(self, **kwargs):
+        def terrain_correction(self, **kwargs):
             captured["terrain_correction_kwargs"] = kwargs
             return self.prod_path
 
@@ -338,9 +342,9 @@ def test_pipeline_tsx_variant_controls_calibration_complexity(
         captured["product_path"] = Path(product_path)
         return FakeOp()
 
-    monkeypatch.setitem(worldsar.pipeline_tsx_csg.__globals__, "_create_gpt_operator", fake_create_gpt_operator)
+    monkeypatch.setattr("sarpyx.snapflow.preprocessing.create_gpt_operator", fake_create_gpt_operator)
 
-    assert worldsar.pipeline_tsx_csg(product_dir, tmp_path / "out") == FakeOp.prod_path
+    assert run_tsx_csg_pipeline(product_dir, tmp_path / "out", create_operator=fake_create_gpt_operator) == FakeOp.prod_path
     assert captured["product_path"] == metadata_xml
     assert captured["calibration_output_complex"] is expected_complex
     assert captured["terrain_correction_kwargs"]["output_complex"] is expected_complex
@@ -348,15 +352,8 @@ def test_pipeline_tsx_variant_controls_calibration_complexity(
 
 
 def test_worldsar_parser_uses_shared_defaults() -> None:
-    args = worldsar.create_parser().parse_args(["--input", "/tmp/product"])
+    from sarpyx.cli.main import create_parser
 
-    assert args.product_path == "/tmp/product"
-    assert args.output_dir is None
-    assert args.cuts_outdir is None
-    assert args.gpt_path is None
-    assert args.grid_path is None
-    assert args.db_dir is None
-    assert args.gpt_memory == "16G"
-    assert args.gpt_cache_size == "8G"
-    assert args.gpt_parallelism == 6
-    assert args.gpt_timeout is None
+    help_text = create_parser().format_help()
+    assert "pipeline" in help_text
+    assert "worldsar" not in help_text

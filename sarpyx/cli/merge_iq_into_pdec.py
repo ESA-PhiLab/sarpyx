@@ -1,5 +1,5 @@
-"""Compatibility shim for older import paths."""
+"""Compatibility import for the shared Sentinel-1 merge operation."""
 
-from .worldsar import merge_iq_into_pdec
+from sarpyx.snapflow.merge import merge_iq_into_pdec
 
 __all__ = ["merge_iq_into_pdec"]

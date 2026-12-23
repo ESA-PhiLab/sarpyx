@@ -21,18 +21,18 @@ from sarpyx.snapflow.tile_writers import normalize_tile_writer
 
 def _tiling_metadata(ctx):
     metadata = ctx.metadata
-    required = ("grid_path", "cuts_outdir", "product_mode")
+    required = ("cuts_outdir", "product_mode")
     missing = [name for name in required if name not in metadata]
     if missing:
         return None
     return {
         "product_wkt": metadata.get("product_wkt"),
-        "grid_path": Path(metadata["grid_path"]),
         "cuts_outdir": Path(metadata["cuts_outdir"]),
         "product_mode": metadata["product_mode"],
         "gpt_kwargs": dict(metadata.get("gpt_kwargs", ctx.gpt_kwargs)),
         "terrain_correction_runs": dict(metadata.get("terrain_correction_runs", {})),
         "tile_writer": normalize_tile_writer(metadata.get("tile_writer", "zarr")),
+        "official_cells": metadata.get("official_cells"),
         "pre_write_hook": metadata.get("pre_write_hook"),
         "report_outdir": Path(metadata["report_outdir"]) if metadata.get("report_outdir") else Path(metadata["cuts_outdir"]),
         "product_name": metadata.get("product_name"),
@@ -59,11 +59,11 @@ def run_tiling_step(ctx, intermediate_product, swath: str | None = None, collect
         return {"skipped": True, "reason": "tiling metadata not available", "intermediate": intermediate_product}
     product_wkt = data["product_wkt"]
     product_mode = data["product_mode"]
-    grid_path = data["grid_path"]
+    official_cells = data["official_cells"]
     source_product = Path(ctx.original_product)
     intermediate_product = Path(intermediate_product)
     product_name = data.get("product_name")
-    collapse_swath_tiles = product_mode == "S1TOPS" and bool(swath)
+    collapse_swath_tiles = product_mode == "S1TOPS" and bool(swath) and not ctx.metadata.get("preserve_swath_tiles", False)
     if product_name:
         product_cuts_dir = data["cuts_outdir"] / product_name
         cuts_outdir = product_cuts_dir if collapse_swath_tiles or not swath else product_cuts_dir / swath
@@ -83,7 +83,7 @@ def run_tiling_step(ctx, intermediate_product, swath: str | None = None, collect
         terrain_correction = data.get("terrain_correction_runs", {}).get(str(intermediate_product))
         tiling_result = _run_tiling(
             tiling_wkt,
-            grid_path,
+            official_cells,
             source_product,
             intermediate_product,
             cuts_outdir,
@@ -132,11 +132,14 @@ def run_tiling_step(ctx, intermediate_product, swath: str | None = None, collect
     return result
 
 
-def finalize_tops_tiling(product_wkt, grid_path, cuts_outdir, swath_products, swath_results, report_outdir=None, product_name=None):
+def finalize_tops_tiling(product_wkt, official_cells, cuts_outdir, swath_products, swath_results, report_outdir=None, product_name=None):
     validation_groups = [item["validation_group"] for item in swath_results]
     tile_writer = next((group.get("tile_writer") for group in validation_groups if group.get("tile_writer")), "zarr")
     if validation_groups:
-        report_name = product_name or next((item["name"] for item in swath_results if item.get("name")), validation_groups[0]["name"])
+        report_name = product_name or next(
+            (item["name"] for item in swath_results if item.get("name")),
+            validation_groups[0].get("name", "TOPS"),
+        )
         pdf_path = Path(report_outdir or cuts_outdir) / f"{report_name}_{tile_writer}_validation_report.pdf"
         _write_h5_validation_report_pdf(pdf_path, report_name, validation_groups)
         if config.db_indexing and any(group.get("rows") for group in validation_groups):
@@ -150,7 +153,19 @@ def finalize_tops_tiling(product_wkt, grid_path, cuts_outdir, swath_products, sw
         verify_kwargs = {"swath_wkts": swath_wkts}
         if tile_writer != "h5":
             verify_kwargs["tile_writer"] = tile_writer
-        _verify_tops_tile_coverage(product_wkt, grid_path, cuts_outdir, swath_products, **verify_kwargs)
+        grid_reference = (
+            swath_results[0].get("tiling_result", {}).get("official_cells")
+            if swath_results else official_cells
+        )
+        if grid_reference is not None:
+            _verify_tops_tile_coverage(
+                product_wkt, grid_reference, cuts_outdir, swath_products,
+                **verify_kwargs,
+            )
+        swath, error = next(iter(errors.items()))
+        raise RuntimeError(f"Tile cutting failed for swath {swath}: {error}") from error
     if validation_groups and any(result["status"] != "success" for group in validation_groups for result in group["results"]):
         raise RuntimeError(f"{tile_writer.upper()} validation failed; report: {pdf_path}")
+    if not any(group["results"] for group in validation_groups):
+        raise RuntimeError("TOPS tiling produced zero tiles across all swaths.")
     return validation_groups

@@ -129,7 +129,9 @@ def step_apply_orbit_file(
     orbit_type: str = "Sentinel Precise (Auto Download)",
     orbit_continue_on_fail: bool = False,
 ):
-    result = ctx.op.ApplyOrbitFile(orbit_type=orbit_type, continue_on_fail=orbit_continue_on_fail)
+    result = ctx.op.apply_orbit_file(
+        orbit_type=orbit_type, continue_on_fail=orbit_continue_on_fail,
+    )
     if result is not None:
         return result
     error_summary = _last_error(ctx)
@@ -213,7 +215,9 @@ def step_band_merge(
 ):
     if output_name_ref:
         output_name = f"{Path(_ref(ctx, output_name_ref)).stem}_MERGED"
-    result = ctx.op.BandMerge(source_products=_refs(ctx, source_refs), output_name=output_name)
+    result = ctx.op.band_merge(
+        source_products=_refs(ctx, source_refs), output_name=output_name,
+    )
     return _require(result, ctx, "BandMerge")
 
 
@@ -247,6 +251,7 @@ def tops_complex_tc_band_names(dim_path: Path) -> list[str]:
 def step_terrain_correction(ctx: PipelineContext, **kwargs):
     kwargs = dict(kwargs)
     source_product = _op_result(ctx)
+    radar_coverage = kwargs.pop("radar_coverage", False)
     split_polarimetric = kwargs.pop("split_polarimetric_resampling", False)
     auto_tops_bands = kwargs.pop("ordered_tops_bands", False) and kwargs.get("source_bands") is None
     if auto_tops_bands:
@@ -279,13 +284,14 @@ def step_terrain_correction(ctx: PipelineContext, **kwargs):
         )
         ctx.op.prod_path = result
     else:
-        result = _require(ctx.op.TerrainCorrection(**kwargs), ctx, "Terrain Correction")
+        result = _require(ctx.op.terrain_correction(**kwargs), ctx, "Terrain Correction")
     runs = ctx.metadata.setdefault("terrain_correction_runs", {})
     runs[str(Path(result))] = {
         "source_product": str(source_product),
         "params": dict(kwargs),
         "output_dir": str(ctx.output_dir),
         "split_polarimetric_resampling": split,
+        "coverage_source": str(source_product) if radar_coverage else None,
     }
     return result
 
@@ -304,11 +310,11 @@ def step_worldsar_tiling(
 
 STEP_REGISTRY = {
     "ApplyOrbitFile": step_apply_orbit_file,
-    "Calibration": lambda ctx, **kw: step_gpt_method(ctx, "Calibration", "Calibration", **kw),
-    "TopsarDerampDemod": lambda ctx, **kw: step_gpt_method(ctx, "TopsarDerampDemod", "TOPSAR-DerampDemod", **kw),
-    "Deburst": lambda ctx, **kw: step_gpt_method(ctx, "Deburst", "TOPSAR-Deburst", **kw),
+    "Calibration": lambda ctx, **kw: step_gpt_method(ctx, "calibration", "Calibration", **kw),
+    "TopsarDerampDemod": lambda ctx, **kw: step_gpt_method(ctx, "topsar_deramp_demod", "TOPSAR-DerampDemod", **kw),
+    "Deburst": lambda ctx, **kw: step_gpt_method(ctx, "deburst", "TOPSAR-Deburst", **kw),
     "TerrainCorrection": step_terrain_correction,
-    "TopsarSplit": lambda ctx, **kw: step_gpt_method(ctx, "TopsarSplit", "TOPSAR-Split", **kw),
+    "TopsarSplit": lambda ctx, **kw: step_gpt_method(ctx, "topsar_split", "TOPSAR-Split", **kw),
     "polarimetric_decomposition": lambda ctx, **kw: step_gpt_method(
         ctx, "polarimetric_decomposition", "Polarimetric decomposition", **kw
     ),

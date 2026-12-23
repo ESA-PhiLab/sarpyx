@@ -38,7 +38,7 @@ def test_split_correction_uses_same_radar_source_and_materializes_bands(tmp_path
         def tc(output_name, **params):
             seen[outdir.name] = product, fmt, budget, params
             return _dim(outdir, output_name, params["source_bands"])
-        return SimpleNamespace(TerrainCorrection=tc)
+        return SimpleNamespace(terrain_correction=tc)
 
     bands = ["i_IW2_VV", "q_IW2_VV", "Alpha", "Entropy", "Anisotropy"]
     output = terrain.run_split_terrain_correction(
@@ -62,8 +62,8 @@ def test_split_correction_uses_same_radar_source_and_materializes_bands(tmp_path
 def test_append_rejects_shifted_grid_even_when_dimensions_match(tmp_path):
     iq = _dim(tmp_path / "complex", "iq", ["i_IW2_VV", "q_IW2_VV"])
     polar = _dim(tmp_path / "scalar", "polar", ["Alpha", "Entropy"], offset=400_010)
-    with pytest.raises(RuntimeError, match="TC grids differ"):
-        terrain._append_aligned_polarimetry(iq, polar, ["Alpha", "Entropy"])
+    with pytest.raises(RuntimeError, match="Terrain-corrected grids differ"):
+        terrain.append_aligned_bands(iq, polar, ["Alpha", "Entropy"])
     assert not (iq.with_suffix(".data") / "Entropy.img").exists()
 
 

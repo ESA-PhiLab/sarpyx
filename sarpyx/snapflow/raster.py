@@ -10,8 +10,9 @@ import h5py
 import pyproj
 
 from sarpyx.snapflow.dimap import get_data_dir_from_dim
+from sarpyx.snapflow.radar_coverage import SUPPORT_BAND, classify_support_window
 from sarpyx.snapflow.tile_writers import PreWriteHook, TilePayload, tile_output_path, write_tile_payloads
-from sarpyx.utils.worldsar_h5 import resolve_expected_band_names_from_dim_product
+from sarpyx.utils.worldsar_tiles import resolve_expected_band_names_from_dim_product
 
 
 def _read_geotransform(dim_path: Path) -> tuple:
@@ -72,35 +73,24 @@ def _feature_with_coords(template: dict, lon: float, lat: float) -> dict:
     return feature
 
 
-def _rectangle_from_bl_anchor(bl_feature: dict) -> dict:
-    from sarpyx.utils.geos import grid_cell_utm_bbox
-
-    epsg = int(bl_feature["properties"]["epsg"].split(":")[1])
-    x_min, y_min, x_max, y_max = grid_cell_utm_bbox({"BL": bl_feature}, epsg)
-    transformer = pyproj.Transformer.from_crs(epsg, 4326, always_xy=True)
-    bl_lon, bl_lat = transformer.transform(x_min, y_min)
-    tl_lon, tl_lat = transformer.transform(x_min, y_max)
-    tr_lon, tr_lat = transformer.transform(x_max, y_max)
-    br_lon, br_lat = transformer.transform(x_max, y_min)
-    return {
-        "TL": _feature_with_coords(bl_feature, tl_lon, tl_lat),
-        "TR": _feature_with_coords(bl_feature, tr_lon, tr_lat),
-        "BR": _feature_with_coords(bl_feature, br_lon, br_lat),
-        "BL": _feature_with_coords(bl_feature, bl_lon, bl_lat),
-    }
-
-
-def _fallback_rectangles_from_contained_points(contained: list[dict]) -> list[dict]:
-    return [_rectangle_from_bl_anchor(feature) for feature in contained]
-
-
-def _utm_bbox_to_pixel_region(utm_bbox: tuple, geotransform: tuple) -> str:
+def _utm_bbox_to_pixel_region(utm_bbox: tuple, geotransform: tuple, *, strict=True) -> str:
     x_min, y_min, x_max, y_max = utm_bbox
-    orig_x, px_w, _, orig_y, _, px_h = geotransform
-    col_start = int(round((x_min - orig_x) / px_w))
-    row_start = int(round((y_max - orig_y) / px_h))
-    width = int(round((x_max - x_min) / px_w))
-    height = int(round((y_max - y_min) / abs(px_h)))
+    orig_x, px_w, rot_x, orig_y, rot_y, px_h = map(float, geotransform)
+    if px_w <= 0 or px_h >= 0 or abs(rot_x) > 1e-10 or abs(rot_y) > 1e-10:
+        raise ValueError("Timeseries cuts require a north-up, non-rotated source raster")
+
+    def integer_pixel(value, label):
+        nearest = round(value)
+        if strict and abs(value - nearest) > 1e-7:
+            raise ValueError(f"{label} is not aligned to an integer source pixel: {value}")
+        return int(nearest) if strict else int(round(value))
+
+    col_start = integer_pixel((x_min - orig_x) / px_w, "Left bound")
+    row_start = integer_pixel((y_max - orig_y) / px_h, "Top bound")
+    width = integer_pixel((x_max - x_min) / px_w, "Width")
+    height = integer_pixel((y_min - y_max) / px_h, "Height")
+    if width <= 0 or height <= 0:
+        raise ValueError("Requested pixel region must have positive dimensions")
     return f"{col_start},{row_start},{width},{height}"
 
 
@@ -238,26 +228,46 @@ def _read_tile_payload_chunk(data_dir: Path, band_names: list[str], band_metadat
         metadata = band_metadata[band_name]
         with rasterio.open(raster_path) as src:
             for payload, window in zip(payloads, windows, strict=True):
-                data = src.read(1, window=window)
+                data = (classify_support_window(src, window) if band_name == SUPPORT_BAND
+                        else src.read(1, window=window))
                 payload.arrays[band_name] = data
                 payload.band_attrs[band_name] = _band_attrs(metadata, data)
+                if src.nodata is not None:
+                    import math
+                    if math.isfinite(src.nodata):
+                        payload.band_attrs[band_name]["nodata"] = src.nodata
     return payloads
 
 
-def _write_h5_subsets_from_dim_rectangles(dim_path: Path, rectangles: list[dict], cuts_dir: Path) -> set[Path]:
-    return _write_tile_subsets_from_dim_rectangles(dim_path, rectangles, cuts_dir, tile_writer="h5")
+def _write_h5_subsets_from_dim_rectangles(dim_path: Path, cells, cuts_dir: Path) -> set[Path]:
+    return _write_tile_subsets_from_dim_rectangles(dim_path, cells, cuts_dir, tile_writer="h5")
 
 
-def _write_tile_subsets_from_dim_rectangles(dim_path: Path, rectangles: list[dict], cuts_dir: Path, tile_writer: str = "h5", pre_write_hook: PreWriteHook | None = None) -> set[Path]:
-    from sarpyx.utils.geos import grid_cell_utm_bbox
-
+def _write_tile_subsets_from_dim_rectangles(
+    dim_path: Path,
+    cells,
+    cuts_dir: Path,
+    tile_writer: str = "h5",
+    pre_write_hook: PreWriteHook | None = None,
+) -> set[Path]:
     geotransform = _read_geotransform(dim_path)
+    source_crs = pyproj.CRS.from_wkt(_read_crs_wkt(dim_path))
     raster_size = _read_raster_size(dim_path)
     subsets = []
-    for rect in rectangles:
-        tile_name = rect["BL"]["properties"]["name"]
-        epsg = int(rect["BL"]["properties"]["epsg"].split(":")[1])
-        region = _utm_bbox_to_pixel_region(grid_cell_utm_bbox(rect, epsg), geotransform)
+    for grid in cells:
+        tile_name = grid.grid_cell
+        if source_crs != grid.crs:
+            raise ValueError(f"Source raster CRS differs from official cell {grid.grid_cell}")
+        region = _utm_bbox_to_pixel_region(grid.bounds, geotransform, strict=True)
+        col, row, width, height = (int(value) for value in region.split(","))
+        actual_transform = _tile_transform(geotransform, region)
+        if (width, height) != (grid.width, grid.height) or any(
+            abs(actual - expected) > 1e-7
+            for actual, expected in zip(actual_transform, grid.affine)
+        ):
+            raise ValueError(
+                f"Source raster lattice does not exactly match official cell {grid.grid_cell}"
+            )
         if _pixel_region_is_within_bounds(region, raster_size):
             subsets.append((region, tile_output_path(cuts_dir, tile_name, tile_writer), tile_name))
     return set(_write_tile_subsets_from_dim(dim_path, subsets, tile_writer=tile_writer, pre_write_hook=pre_write_hook)) if subsets else set()

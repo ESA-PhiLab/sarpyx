@@ -83,19 +83,73 @@ def run_pipeline_target(
     gpt_cache_size="8G",
     snap_userdir=None,
     product_wkt=None,
-    grid_path=None,
+    grid_registry=None,
+    sequence_plan=None,
     cuts_outdir=None,
     tile_writer="zarr",
     keep_intermediate=True,
 ):
     spec = load_pipeline(target)
+    grid_path = grid_registry
     params = dict(params or {})
+    official_cells = None
+    if sequence_plan is not None:
+        from sarpyx.utils.timeseries_grid import read_plan_grid, select_acquisition_tasks
+
+        sequence_plan = Path(sequence_plan).expanduser().resolve(strict=True)
+        plan_payload, official_cells = read_plan_grid(sequence_plan)
+        if not params.get("timeseries_output"):
+            raise ValueError("--sequence-plan requires timeseries_output=true")
+        configured_resolution = params.get("timeseries_grid_resolution")
+        if (configured_resolution is not None
+                and float(configured_resolution) != 10.0):
+            raise ValueError(
+                "timeseries_grid_resolution conflicts with the frozen sequence plan"
+            )
+        if spec.input_kind == "single":
+            if input_path is None:
+                raise ValueError(f"Pipeline {spec.name!r} requires --input.")
+            input_path = Path(input_path).expanduser()
+            if not input_path.exists():
+                raise FileNotFoundError(f"Input product does not exist: {input_path}")
+            requested_swath = params.get("sentinel_swath")
+            tasks = select_acquisition_tasks(plan_payload, input_path, requested_swath)
+            selected_cells = {plan["cell_id"] for plan in tasks}
+            official_cells = {
+                cell: grid for cell, grid in official_cells.items()
+                if cell in selected_cells
+            }
+            if not official_cells:
+                raise ValueError(
+                    f"Frozen plan has no official grids for acquisition {selected_id!r}"
+                )
+        params["timeseries_grid_resolution"] = 10.0
+        params["official_cells"] = official_cells
+    elif (spec.product_mode or "").startswith("S1") and (
+        grid_registry is not None or cuts_outdir is not None
+    ):
+        raise ValueError(
+            "Registry-only S1 tiling is unsupported because it does not freeze "
+            "the same official grid for Terrain-Correction and cutting. Use "
+            "automatic preparation with --grid-registry to generate a task plan, "
+            "then process with --sequence-plan. --grid-registry is not a "
+            "processing argument."
+        )
     output_dir = Path(output_dir).expanduser()
     output_dir.mkdir(parents=True, exist_ok=True)
     _configure_snap(gpt_path, snap_userdir)
     if spec.input_kind == "single":
-        return _run_single(spec, input_path, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer, keep_intermediate)
-    return _run_double(spec, master, slave, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer)
+        return _run_single(
+            spec, input_path, output_dir, params, gpt_memory,
+            gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt,
+            grid_path, cuts_outdir, tile_writer, keep_intermediate,
+            official_cells,
+        )
+    return _run_double(
+        spec, master, slave, output_dir, params, gpt_memory,
+        gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt,
+        grid_path, cuts_outdir, tile_writer, official_cells,
+    )
 
 
 def _configure_snap(gpt_path, snap_userdir) -> None:
@@ -105,24 +159,39 @@ def _configure_snap(gpt_path, snap_userdir) -> None:
 
 
 def _resolve_grid_path(grid_path):
-    if grid_path is not None:
-        return Path(grid_path).expanduser()
-    base_path = config._expand_path(config.BASE_PATH)
-    default_grid = config._expand_path(config.GRID_PATH) if config.GRID_PATH else base_path / "grid" / "grid_10km.geojson"
-    return config.ensure_grid_file(default_grid, base_path)
+    if grid_path is None:
+        grid_path = config.GRID_REGISTRY_PATH
+    if grid_path is None:
+        raise ValueError(
+            "Tiling requires resolved official-cell definitions from a generated "
+            "task plan. Use --grid-registry during automatic preparation, then "
+            "pass the generated plan with --sequence-plan."
+        )
+    path = Path(grid_path).expanduser()
+    if not path.is_file():
+        raise FileNotFoundError(f"Official Major TOM registry not found: {path}")
+    if path.suffix.lower() in {".json", ".geojson"}:
+        raise ValueError(
+            "GeoJSON/grid paths are not accepted during processing. Use "
+            "--grid-registry during automatic preparation, then pass the "
+            "generated plan with --sequence-plan."
+        )
+    return path
 
 
-def _run_single(spec, input_path, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer, keep_intermediate):
+def _run_single(spec, input_path, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer, keep_intermediate, official_cells=None):
     if input_path is None:
         raise ValueError(f"Pipeline {spec.name!r} requires --input.")
     input_path = Path(input_path).expanduser()
     cuts_requested = cuts_outdir is not None
     if spec.runner is not None:
         cuts_outdir = Path(cuts_outdir).expanduser() if cuts_outdir else output_dir / "tiles"
-        if grid_path is not None or cuts_requested:
+        if official_cells is None and (grid_path is not None or cuts_requested):
             grid_path = _resolve_grid_path(grid_path)
-        params.setdefault("pre_write_hook", _pre_write_hook(spec, input_path, tile_writer))
+        params.setdefault("pre_write_hook", _pre_write_hook(spec, input_path, tile_writer, params))
         params.setdefault("product_name", product_output_name(input_path))
+        runner_params = dict(params)
+        runner_params.pop("official_cells", None)
         return spec.runner(
             input_path,
             output_dir,
@@ -136,25 +205,29 @@ def _run_single(spec, input_path, output_dir, params, gpt_memory, gpt_parallelis
             product_mode=spec.product_mode,
             tile_writer=tile_writer,
             keep_intermediate=keep_intermediate,
-            **params,
+            official_cells=official_cells,
+            **runner_params,
         )
     recipe = _recipe(spec.module, params)
     gpt_kwargs = dict(gpt_memory=gpt_memory, gpt_parallelism=gpt_parallelism, gpt_timeout=gpt_timeout, gpt_cache_size=gpt_cache_size)
-    if grid_path is not None or cuts_requested:
+    if official_cells is None and (grid_path is not None or cuts_requested):
         grid_path = _resolve_grid_path(grid_path)
-    metadata = _tiling_metadata(spec, product_wkt, grid_path, cuts_outdir, tile_writer)
+    metadata = _tiling_metadata(
+        spec, product_wkt, grid_path, cuts_outdir, tile_writer,
+        official_cells=official_cells,
+    )
     ctx = make_context(input_path, output_dir, getattr(spec.module, "OUTPUT_FORMAT", "BEAM-DIMAP"), gpt_kwargs, metadata=metadata)
     run_steps(ctx, recipe)
     return ctx.current_product
 
 
-def _run_double(spec, master, slave, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer):
+def _run_double(spec, master, slave, output_dir, params, gpt_memory, gpt_parallelism, gpt_timeout, gpt_cache_size, product_wkt, grid_path, cuts_outdir, tile_writer, official_cells=None):
     if master is None or slave is None:
         raise ValueError(f"Pipeline {spec.name!r} requires --master and --slave.")
     master_path = Path(master).expanduser()
     cuts_requested = cuts_outdir is not None
     cuts_outdir = Path(cuts_outdir).expanduser() if cuts_outdir else output_dir / "tiles"
-    if grid_path is not None or cuts_requested:
+    if official_cells is None and (grid_path is not None or cuts_requested):
         grid_path = _resolve_grid_path(grid_path)
     return run_insar_pipeline(
         master_path,
@@ -175,6 +248,7 @@ def _run_double(spec, master, slave, output_dir, params, gpt_memory, gpt_paralle
             tile_writer,
             pre_write_hook=_pre_write_hook(spec, master_path, tile_writer),
             product_name=product_output_name(master_path),
+            official_cells=official_cells,
         ),
     )
 
@@ -186,12 +260,16 @@ def _recipe(module: ModuleType, params: dict[str, Any]):
     return steps(**params)
 
 
-def _tiling_metadata(spec, product_wkt, grid_path, cuts_outdir, tile_writer, pre_write_hook=None, product_name=None):
-    if grid_path is None or cuts_outdir is None:
+def _tiling_metadata(spec, product_wkt, grid_path, cuts_outdir, tile_writer, pre_write_hook=None, product_name=None, official_cells=None):
+    if grid_path is not None and official_cells is None:
+        raise ValueError(
+            "Tiling requires resolved official-cell definitions; registry paths "
+            "are supported only during automatic task preparation."
+        )
+    if official_cells is None or cuts_outdir is None:
         return {}
     product_mode = getattr(spec.module, "PRODUCT_MODE", spec.product_mode or "CUSTOM")
     metadata = {
-        "grid_path": Path(grid_path).expanduser(),
         "cuts_outdir": Path(cuts_outdir).expanduser(),
         "product_mode": product_mode,
         "tile_writer": tile_writer,
@@ -202,14 +280,21 @@ def _tiling_metadata(spec, product_wkt, grid_path, cuts_outdir, tile_writer, pre
         metadata["pre_write_hook"] = pre_write_hook
     if product_name is not None:
         metadata["product_name"] = product_name
+    metadata["official_cells"] = official_cells
     return metadata
 
 
-def _pre_write_hook(spec, product_path, tile_writer):
+def _pre_write_hook(spec, product_path, tile_writer, params=None):
     product_mode = getattr(spec.module, "PRODUCT_MODE", spec.product_mode)
     if tile_writer != "zarr" or product_mode not in {"S1TOPS", "S1STRIP", "S1INSAR"}:
         return None
-    subap_features = SubapFeatureConfig(enabled=False) if product_mode == "S1INSAR" else None
+    # The recipe CLI (including PBS workers) must share the H-Alpha window
+    # with derived Zarr features, just like the worldsar CLI.
+    window_size = (params or {}).get("sentinel_pdec_window_size", 5)
+    subap_features = SubapFeatureConfig(
+        enabled=product_mode != "S1INSAR", window_size=window_size,
+    )
+    subap_features.validate()
     return make_worldsar_zarr_tile_hook(
         product_path,
         product_mode=product_mode,

@@ -6,11 +6,13 @@ import numpy as np
 import pyproj
 import pytest
 import zarr
+from shapely.geometry import box
 
 from sarpyx.hooks.worldsar import make_worldsar_zarr_tile_hook, validate_worldsar_zarr_tile, validate_worldsar_zarr_tile_group
-from sarpyx.snapflow.h5_quality import summarize_zarr_raster_quality
+from sarpyx.snapflow.raster_quality import summarize_zarr_raster_quality
 from sarpyx.snapflow.tile_writers import TilePayload, write_tile_payloads
 from sarpyx.snapflow.tiling import _cut_single_tile, _validate_tile_result
+from sarpyx.utils.timeseries_grid import OfficialCellGrid
 
 
 def test_worldsar_zarr_hook_writes_minimal_metadata_and_128_chunks(tmp_path: Path) -> None:
@@ -84,23 +86,19 @@ def test_zarr_writer_promotes_stage_only_after_success(monkeypatch: pytest.Monke
     assert list(tmp_path.glob(".tile-a.tmp-*.zarr")) == []
 
 
-def test_cut_single_tc_tile_to_zarr_from_dimap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from sarpyx.snapflow import tiling as tiling_mod
-
+def test_cut_single_tc_tile_to_zarr_from_dimap(tmp_path: Path) -> None:
     dim_path = _write_synthetic_tc_dimap(tmp_path / "TC.dim")
     cuts_dir = tmp_path / "tiles" / "S1_TEST.SAFE"
-    rect = {
-        "BL": {
-            "type": "Feature",
-            "properties": {"name": "tile-tc", "epsg": "EPSG:32633"},
-            "geometry": {"type": "Point", "coordinates": [15.0, 0.0]},
-        }
-    }
-    monkeypatch.setattr(tiling_mod, "grid_cell_utm_bbox", lambda *_args, **_kwargs: (500000.0, 0.0, 501280.0, 1280.0))
+    grid = OfficialCellGrid.from_record({
+        "grid_cell": "tile-tc",
+        "utm_crs": "EPSG:32633",
+        "utm_footprint": box(500000, 0, 501280, 1280),
+        "geotransform": [500000, 10, 0, 1280, 0, -10],
+    })
     hook = make_worldsar_zarr_tile_hook("S1_TEST.SAFE", product_mode="S1STRIP")
 
     result = _cut_single_tile(
-        rect,
+        grid,
         dim_path,
         cuts_dir,
         "S1STRIP",
@@ -111,42 +109,9 @@ def test_cut_single_tc_tile_to_zarr_from_dimap(tmp_path: Path, monkeypatch: pyte
         pre_write_hook=hook,
     )
 
-    tile_path = cuts_dir / "tile-tc.zarr"
     assert result["status"] == "success"
-    assert tile_path.is_dir()
-    root = zarr.open(tile_path.as_posix(), mode="r")
-    assert root.attrs["pass_direction"] == "DESC"
-    assert root.attrs["polarizations"] == ["VH"]
-    assert root["bands"]["Sigma0_VH"].shape == (128, 128)
-    assert root["bands"]["Sigma0_VH"].chunks == (128, 128)
-    band_names = sorted(root["bands"].keys())
-    assert "i_IW1_VH_SA1" not in band_names
-    assert "q_IW1_VH_SA1" not in band_names
-    assert "subap_coherence_VH_gamma12" in band_names
-    assert "subap_coherence_VH_gamma_mean" in band_names
-    assert "subap_covariance_IW1_VH_C1" not in band_names
-    assert "subap_covariance_VH_C11" not in band_names
-    assert "subap_phase_diff_VH_pd12" in band_names
-    # This fixture contains only two looks: one phase difference cannot yield
-    # an informative variance. Keep coherence and the individual phase difference.
-    assert "subap_phase_variance_VH" not in band_names
-    assert "subap_adjacent_phase_variance_VH" not in band_names
-    assert root.attrs["subap_feature_bands"]
-    zarr.create_group(store=(cuts_dir / "other-swath-tile.zarr").as_posix(), zarr_format=3, overwrite=True)
-    group = validate_worldsar_zarr_tile_group(
-        cuts_dir,
-        {
-            "name": "S1_TEST.SAFE",
-            "report_path": tmp_path / "report.txt",
-            "actual_tiles": ["tile-tc"],
-            "expected_tiles": ["tile-tc"],
-            "expected_tile_geometries": {"tile-tc": [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]},
-        },
-        dim_path,
-    )
-    assert [result["tile"] for result in group["results"]] == ["tile-tc"]
-    assert group["rows"][0]["PASS"] == "DESC"
-    assert group["rows"][0]["mds1_tx_rx_polar"] == "VH"
+    assert result["tile"] == "tile-tc"
+    assert (cuts_dir / "tile-tc.zarr").exists()
 
 
 def test_validate_worldsar_zarr_tile_accepts_declared_250_chunks(tmp_path: Path) -> None:

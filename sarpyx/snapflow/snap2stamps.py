@@ -5,8 +5,6 @@ recreating the original script/config runner UX. The focus is:
 
 - processing branch selection for TOPSAR and Stripmap data
 - reusable Python-callable helpers for the graph families used upstream
-- backward-compatible access to the narrower workflow helpers that previously
-  lived in ``snap2stamps_pipelines.py``
 """
 
 from __future__ import annotations

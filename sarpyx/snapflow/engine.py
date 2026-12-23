@@ -12,6 +12,7 @@ import threading
 import warnings
 import zipfile
 from pathlib import Path
+from shlex import quote
 from typing import List, Optional, Union
 from urllib import request
 from xml.sax.saxutils import escape
@@ -244,7 +245,7 @@ class GPT:
             for name, value in parameters.items():
                 rendered = json.dumps(Path(value).as_posix() if isinstance(value, Path) else value)
                 self.current_cmd.append(f"-P{name}={rendered}")
-        self.current_cmd.append(graph_path.as_posix())
+        self.current_cmd.append(quote(graph_path.as_posix()))
 
         if self._execute_command():
             self.prod_path = output_path
@@ -1795,48 +1796,6 @@ class GPT:
         self.current_cmd.append(f'Update-Geo-Reference {" ".join(cmd_params)}')
         return self._call(suffix='UGR', output_name=output_name)
 
-    def add_elevation(
-        self,
-        dem_name: str = 'SRTM 3Sec',
-        dem_resampling_method: str = 'BICUBIC_INTERPOLATION',
-        elevation_band_name: str = 'elevation',
-        external_dem_file: Optional[str | Path] = None,
-        external_dem_no_data_value: float = 0.0,
-        output_name: Optional[str] = None
-    ) -> Optional[str]:
-        """Add a DEM elevation band to the product.
-        
-        This method creates an elevation band from a specified DEM source and
-        appends it to the product for downstream processing.
-        
-        Args:
-            dem_name: The digital elevation model to use.
-                Must be one of 'ACE', 'ASTER 1sec GDEM', 'GETASSE30',
-                'SRTM 1Sec HGT', 'SRTM 3Sec'.
-            dem_resampling_method: DEM resampling method.
-            elevation_band_name: Name of the elevation band.
-            external_dem_file: Path to external DEM file.
-            external_dem_no_data_value: No data value for external DEM.
-            output_name: Custom output filename (without extension).
-        
-        Returns:
-            Path to output product with elevation band, or None if failed.
-        """
-        self._reset_command()
-        
-        cmd_params = [
-            f'-PdemName="{dem_name}"',
-            f'-PdemResamplingMethod={dem_resampling_method}',
-            f'-PexternalDEMNoDataValue={external_dem_no_data_value}',
-            f'-PelevationBandName="{elevation_band_name}"'
-        ]
-        
-        if external_dem_file:
-            cmd_params.append(f'-PexternalDEMFile={Path(external_dem_file).as_posix()}')
-        
-        self.current_cmd.append(f'AddElevation {" ".join(cmd_params)}')
-        return self._call(suffix='ELEV', output_name=output_name)
-
     def three_pass_dinsar(
         self,
         source_products: Optional[List[str | Path]] = None,
@@ -3196,7 +3155,11 @@ class GPT:
             f'-PuseCoherenceMask={str(use_coherence_mask).lower()}',
             f'-PcoherenceThreshold={coherence_threshold}'
         ]
-        
+
+        for i, cmd_part in enumerate(self.current_cmd):
+            if cmd_part.startswith('-Ssource='):
+                self.current_cmd[i] = cmd_part.replace('-Ssource=', '-SsourceProduct=', 1)
+                break
         self.current_cmd.append(f'GoldsteinPhaseFiltering {" ".join(cmd_params)}')
         return self._call(suffix='GPHS', output_name=output_name)
 
@@ -6774,156 +6737,3 @@ class GPT:
         return self._call(suffix='FLH', output_name=output_name)
 
     # Legacy method names for backward compatibility
-    ImportVector = import_vector
-    LandMask = land_mask
-    TerrainMask = terrain_mask
-    TerrainFlattening = terrain_flattening
-    Calibration = calibration
-    ThermalNoiseRemoval = thermal_noise_removal
-    Deburst = deburst
-    Multilook = multilook
-    AdaptiveThresholding = adaptive_thresholding
-    ObjectDiscrimination = object_discrimination
-    Subset = subset
-    SetNoDataValue = set_no_data_value
-    SupervisedWishartClassification = supervised_wishart_classification
-    StatisticsOp = statistics_op
-    SubGraph = subgraph
-    StampsExport = stamps_export
-    StackSplit = stack_split
-    AatsrSST = aatsr_sst
-    AatsrUngrid = aatsr_ungrid
-    WindFieldEstimation = wind_field_estimation
-    Wdvi = wdvi
-    SaviOp = savi
-    Warp = warp
-    SRGR = srgr
-    SmacOp = smac_op
-    SMDielectricModeling = sm_dielectric_modeling
-    SliceAssembly = slice_assembly
-    UpdateGeoReference = update_geo_reference
-    AddElevation = add_elevation
-    ThreePassDInSAR = three_pass_dinsar
-    TemporalPercentile = temporal_percentile
-    SpectralAngleMapperOp = spectral_angle_mapper
-    SpeckleFilter = speckle_filter
-    SpeckleDivergence = speckle_divergence
-    SnaphuImport = snaphu_import
-    Unmix = unmix
-    Undersample = undersample
-    Tsavi = tsavi
-    Tndvi = tndvi
-    TopsarSplit = topsar_split
-    TopsarMerge = topsar_merge
-    TopsarDerampDemod = topsar_deramp_demod
-    TopoPhaseRemoval = topo_phase_removal
-    ToolAdapter = tool_adapter
-    ApplyOrbitFile = apply_orbit_file
-    TerrainCorrection = terrain_correction
-    SarSimTerrainCorrection = sar_sim_terrain_correction
-    SarSimulation = sar_simulation
-    SarMosaic = sar_mosaic
-    S2Resampling = s2_resampling
-    S2repOp = s2rep
-    Demodulate = demodulate
-    Write = write
-    TileWriter = tile_writer
-    StackAveraging = stack_averaging
-    BandMaths = band_maths
-    BandSelect = band_select
-    BandMerge = band_merge
-    Coherence = coherence
-    Interferogram = interferogram
-    GoldsteinPhaseFiltering = goldstein_phase_filtering
-    BackGeocoding = back_geocoding
-    CreateStack = create_stack
-    Resample = resample
-    LinearToFromdB = linear_to_from_db
-    RemoveGRDBorderNoise = remove_grd_border_noise
-    Collocate = collocate
-    PolarimetricDecomposition = polarimetric_decomposition
-    PolarimetricParameters = polarimetric_parameters
-    OffsetTracking = offset_tracking
-    Ndvi = ndvi
-    Reproject = reproject
-    PolarimetricMatrices = polarimetric_matrices
-    PolarimetricSpeckleFilter = polarimetric_speckle_filter
-    PolarimetricClassification = polarimetric_classification
-    ReadProduct = read_product
-    MergeProducts = merge_products
-    Mosaic = mosaic
-    Flip = flip
-    ImageFilter = image_filter
-    ConvertDatatype = convert_datatype
-    LandSeaMask = land_sea_mask
-    EnhancedSpectralDiversity = enhanced_spectral_diversity
-    PhaseToDisplacement = phase_to_displacement
-    PhaseToElevation = phase_to_elevation
-    PhaseToHeight = phase_to_height
-    SnaphuExport = snaphu_export
-    CrossCorrelation = cross_correlation
-    DEMAssistedCoregistration = dem_assisted_coregistration
-    EAPPhaseCorrection = eap_phase_correction
-    EllipsoidCorrectionRD = ellipsoid_correction_rd
-    RangeFilter = range_filter
-    AzimuthFilter = azimuth_filter
-    BandPassFilter = band_pass_filter
-    Oversample = oversample
-    GLCM = glcm
-    PCA = pca
-    KMeansClusterAnalysis = k_means_cluster_analysis
-    EMClusterAnalysis = em_cluster_analysis
-    RandomForestClassifier = random_forest_classifier
-    DecisionTree = decision_tree
-    Arvi = arvi
-    Dvi = dvi
-    Gemi = gemi
-    Gndvi = gndvi
-    Ipvi = ipvi
-    Mcari = mcari
-    Mndwi = mndwi
-    Msavi2 = msavi2
-    Msavi = msavi
-    Mtci = mtci
-    Ndwi = ndwi
-    Rvi = rvi
-    Bi2 = bi2
-    Bi = bi
-    Ci = ci
-    Ireci = ireci
-    Ndi45 = ndi45
-    Ndpi = ndpi
-    Ndti = ndti
-    Ndwi2 = ndwi2
-    Pssra = pssra
-    Pvi = pvi
-    Reip = reip
-    Ri = ri
-    C2rccMsi = c2rcc_msi
-    C2rccOlci = c2rcc_olci
-    C2rccS2Msi = c2rcc_s2_msi
-    Biophysical = biophysical
-    Biophysical10m = biophysical_10m
-    BiophysicalLandsat8 = biophysical_landsat8
-    CompactpolRadarVegetationIndex = compactpol_radar_vegetation_index
-    GeneralizedRadarVegetationIndices = generalized_radar_vegetation_indices
-    RadarVegetationIndex = radar_vegetation_index
-    ChangeDetection = change_detection
-    ChangeVectorAnalysis = change_vector_analysis
-    AddLandCover = add_land_cover
-    CloudProb = cloud_prob
-    DoubleDifferenceInterferogram = double_difference_interferogram
-    AddElevation = add_elevation
-    FillDemHole = fill_dem_hole
-    ComputeSlopeAspect = compute_slope_aspect
-    CpDecomposition = cp_decomposition
-    CpSimulation = cp_simulation
-    CpStokesParameters = cp_stokes_parameters
-    Coregistration = coregistration
-    EllipsoidCorrectionGg = ellipsoid_correction_gg
-    CrossResampling = cross_resampling
-    BandsDifference = bands_difference
-    BandsExtractor = bands_extractor
-    Binning = binning
-    FuClassification = fu_classification
-    FlhMci = flh_mci

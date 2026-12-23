@@ -1,82 +1,54 @@
-"""WorldSAR grid-cell selection for tiling."""
-
+"""Selection of official Major TOM cells using their complete footprints."""
 from __future__ import annotations
 
-import json
-from pathlib import Path
-from typing import Any
+from collections.abc import Mapping
 
-import pyproj
 from shapely import wkt
-from shapely.geometry import Point, Polygon, box
-from shapely.prepared import prep
 
-from sarpyx.utils.geos import grid_cell_utm_bbox
-
-GRID_MARGIN_DEGREES = 1.0
+from sarpyx.utils.timeseries_grid import (
+    OfficialCellGrid, geographic_predicate,
+)
 
 
-def select_intersecting_grid_rectangles(product_wkt: str, grid_geojson_path: str | Path) -> list[dict[str, Any]]:
+def select_intersecting_cells(
+    product_wkt: str,
+    official_cells: Mapping[str, OfficialCellGrid],
+) -> list[OfficialCellGrid]:
+    """Return exact official cells intersecting the supplied geographic WKT.
+
+    Cell records are frozen individually and cannot be represented by one global
+    width/height/origin setting.
+    """
     product_geom = wkt.loads(product_wkt)
-    prepared_product = prep(product_geom)
-    minx, miny, maxx, maxy = product_geom.bounds
-    candidate_bounds = box(minx - GRID_MARGIN_DEGREES, miny - GRID_MARGIN_DEGREES, maxx + GRID_MARGIN_DEGREES, maxy + GRID_MARGIN_DEGREES)
-    rectangles = []
-    for feature in _grid_features(grid_geojson_path):
-        if not _feature_has_tile_metadata(feature):
-            continue
-        point = feature["geometry"]["coordinates"]
-        if not candidate_bounds.intersects(Point(point[0], point[1])):
-            continue
-        rectangle = _grid_cell_rectangle(feature)
-        if prepared_product.intersects(_rectangle_polygon(rectangle)):
-            rectangles.append(rectangle)
-    return _dedupe_rectangles(rectangles)
+    if product_geom.is_empty or not product_geom.is_valid:
+        raise ValueError("Product footprint WKT must be a valid nonempty geometry")
+    if not isinstance(official_cells, Mapping):
+        raise ValueError(
+            "Tiling requires decoded official-cell definitions, not a registry path."
+        )
+    grids = []
+    for cell, grid in sorted(official_cells.items()):
+        if not isinstance(grid, OfficialCellGrid) or str(cell) != grid.grid_cell:
+            raise ValueError("Selection requires decoded official cell objects keyed by cell ID")
+        grids.append(grid)
+    if not grids:
+        raise ValueError("Tiling requires at least one resolved official-cell definition")
+    if not grids:
+        raise ValueError("Tiling requires at least one resolved official-cell definition")
+    grids = [grid for grid in grids
+             if grid.geographic_footprint is not None
+             and geographic_predicate(product_geom, grid.geographic_footprint)]
+    return grids
 
 
-def _grid_features(grid_geojson_path: str | Path) -> list[dict[str, Any]]:
-    with Path(grid_geojson_path).open("r", encoding="utf-8") as file_obj:
-        payload = json.load(file_obj)
-    return list(payload.get("features") or [])
-
-
-def _feature_has_tile_metadata(feature: dict[str, Any]) -> bool:
-    props = feature.get("properties") or {}
-    coords = (feature.get("geometry") or {}).get("coordinates") or []
-    return bool(props.get("name") and props.get("epsg") and len(coords) >= 2)
-
-
-def _grid_cell_rectangle(feature: dict[str, Any]) -> dict[str, Any]:
-    epsg = int(str(feature["properties"]["epsg"]).split(":")[-1])
-    x_min, y_min, x_max, y_max = grid_cell_utm_bbox({"BL": feature}, epsg)
-    transformer = pyproj.Transformer.from_crs(epsg, 4326, always_xy=True)
-    corners = {
-        "TL": transformer.transform(x_min, y_max),
-        "TR": transformer.transform(x_max, y_max),
-        "BR": transformer.transform(x_max, y_min),
-        "BL": transformer.transform(x_min, y_min),
-    }
+def fully_covered_official_cells(product_wkt, official_cells):
+    """Return IDs whose complete official geographic footprints are covered."""
+    geometry = wkt.loads(product_wkt)
+    if geometry.is_empty or not geometry.is_valid:
+        raise ValueError("Product footprint WKT must be a valid nonempty geometry")
+    grids = list(official_cells.values()) if isinstance(official_cells, Mapping) else list(official_cells)
     return {
-        corner: {
-            "type": "Feature",
-            "properties": dict(feature["properties"]),
-            "geometry": {"type": "Point", "coordinates": [float(lon), float(lat)]},
-        }
-        for corner, (lon, lat) in corners.items()
+        grid.grid_cell for grid in grids
+        if grid.geographic_footprint is not None
+        and geographic_predicate(geometry, grid.geographic_footprint, "covers")
     }
-
-
-def _rectangle_polygon(rectangle: dict[str, Any]) -> Polygon:
-    return Polygon([rectangle[corner]["geometry"]["coordinates"] for corner in ("TL", "TR", "BR", "BL")])
-
-
-def _dedupe_rectangles(rectangles: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen = set()
-    unique = []
-    for rectangle in rectangles:
-        name = rectangle["BL"]["properties"]["name"]
-        if name in seen:
-            continue
-        seen.add(name)
-        unique.append(rectangle)
-    return sorted(unique, key=lambda item: item["BL"]["properties"]["name"])

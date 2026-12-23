@@ -1,4 +1,5 @@
 import zipfile
+import json
 from pathlib import Path
 
 import h5py
@@ -12,6 +13,12 @@ from shapely import wkt
 from sarpyx.pipelines import runner as pipeline_runner
 from sarpyx.snapflow import preprocessing
 from sarpyx.snapflow.footprint_wkt import resolve_source_product_wkt, resolve_tiling_wkt
+
+
+def _official_cells():
+    fixture_path = Path(__file__).parent / "data" / "major_tom_pixel10m_fixture.json"
+    records = json.loads(fixture_path.read_text(encoding="utf-8"))["records"]
+    return {"486U_639L": records["486U_639L"]}
 
 
 def _tsx_product_xml() -> str:
@@ -86,12 +93,14 @@ def test_pipeline_tiling_metadata_does_not_require_product_wkt(tmp_path: Path, p
     metadata = pipeline_runner._tiling_metadata(
         pipeline_runner.BUILTIN_PIPELINES[pipeline_name],
         None,
-        tmp_path / "grid.geojson",
+        None,
         tmp_path / "cuts",
         "zarr",
+        official_cells=_official_cells(),
     )
 
-    assert metadata["grid_path"] == tmp_path / "grid.geojson"
+    assert metadata["official_cells"] == _official_cells()
+    assert "grid_path" not in metadata
     assert metadata["cuts_outdir"] == tmp_path / "cuts"
     assert metadata["product_mode"] in {"TSX", "NISAR", "BM"}
     assert "product_wkt" not in metadata
@@ -100,13 +109,14 @@ def test_pipeline_tiling_metadata_does_not_require_product_wkt(tmp_path: Path, p
 def test_preprocessing_tiling_metadata_does_not_require_product_wkt(tmp_path: Path) -> None:
     metadata = preprocessing._tiling_metadata(
         product_wkt=None,
-        grid_path=tmp_path / "grid.geojson",
+        official_cells=_official_cells(),
         cuts_outdir=tmp_path / "cuts",
         product_mode="NISAR",
         gpt_kwargs={"gpt_memory": "16G"},
     )
 
-    assert metadata["grid_path"] == tmp_path / "grid.geojson"
+    assert metadata["official_cells"] == _official_cells()
+    assert "grid_path" not in metadata
     assert metadata["cuts_outdir"] == tmp_path / "cuts"
     assert metadata["product_mode"] == "NISAR"
     assert metadata["gpt_kwargs"] == {"gpt_memory": "16G"}
