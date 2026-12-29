@@ -89,10 +89,10 @@ Convert DN values to radiometrically calibrated backscatter coefficients:
 
 ```python
 # Single polarization calibration
-cal_product = gpt.Calibration(Pols=['VH'])
+cal_product = gpt.calibration(Pols=['VH'])
 
 # Multi-polarization calibration
-cal_product = gpt.Calibration(
+cal_product = gpt.calibration(
     Pols=['VV', 'VH'], 
     output_complex=True  # Preserve complex values
 )
@@ -110,7 +110,7 @@ Remove burst boundaries from TOPSAR SLC/GRD products:
 
 ```python
 # Deburst Sentinel-1 TOPSAR data
-deb_product = gpt.Deburst(Pols=['VV', 'VH'])
+deb_product = gpt.deburst(Pols=['VV', 'VH'])
 
 # The debursted product has continuous azimuth coverage
 print(f"Debursted product: {deb_product}")
@@ -122,7 +122,7 @@ Reduce speckle by averaging neighboring pixels:
 
 ```python
 # Apply multi-looking
-ml_product = gpt.Multilook(
+ml_product = gpt.multilook(
     nRgLooks=2,    # Range looks
     nAzLooks=4     # Azimuth looks  
 )
@@ -142,7 +142,7 @@ Extract spatial subsets for focused analysis:
 
 ```python
 # Pixel coordinates subset
-subset_product = gpt.Subset(
+subset_product = gpt.subset(
     loc=[1500, 2000],      # Center pixel [x, y]
     sourceBands=['Intensity_VH'],
     idx="01",              # Subset identifier
@@ -151,7 +151,7 @@ subset_product = gpt.Subset(
 )
 
 # Geographic coordinates subset
-subset_geo = gpt.Subset(
+subset_geo = gpt.subset(
     loc=[12.4964, 41.9028],  # [longitude, latitude]
     sourceBands=['Intensity_VV', 'Intensity_VH'],
     idx="Rome",
@@ -173,13 +173,13 @@ def preprocess_sentinel1_standard(input_path, output_dir, polarizations=['VV', '
     
     # Step 1: TOPSAR Deburst (SLC products only)
     print("Step 1: Debursting...")
-    deb_product = gpt.Deburst(Pols=polarizations)
+    deb_product = gpt.deburst(Pols=polarizations)
     if not deb_product:
         raise RuntimeError("Deburst operation failed")
     
     # Step 2: Radiometric Calibration
     print("Step 2: Radiometric calibration...")
-    cal_product = gpt.Calibration(
+    cal_product = gpt.calibration(
         Pols=polarizations,
         output_complex=False  # Intensity output for most applications
     )
@@ -188,7 +188,7 @@ def preprocess_sentinel1_standard(input_path, output_dir, polarizations=['VV', '
     
     # Step 3: Multi-looking (optional)
     print("Step 3: Multi-looking...")
-    ml_product = gpt.Multilook(nRgLooks=1, nAzLooks=4)
+    ml_product = gpt.multilook(nRgLooks=1, nAzLooks=4)
     
     # Step 4: Convert to final format
     print("Step 4: Converting to GeoTIFF...")
@@ -221,11 +221,11 @@ def preprocess_cosmo_skymed(input_path, output_dir, polarization='HH'):
     
     # Step 1: Multi-looking first (typically needed for CSK)
     print("Step 1: Multi-looking...")
-    ml_product = gpt.Multilook(nRgLooks=2, nAzLooks=2)
+    ml_product = gpt.multilook(nRgLooks=2, nAzLooks=2)
     
     # Step 2: Radiometric Calibration
     print("Step 2: Calibration...")
-    cal_product = gpt.Calibration(Pols=[polarization])
+    cal_product = gpt.calibration(Pols=[polarization])
     
     return {
         'multilook': ml_product,
@@ -245,10 +245,10 @@ def apply_land_sea_mask(input_product, coastline_shapefile=None):
     
     if coastline_shapefile:
         # Import external vector data
-        vector_product = gpt.ImportVector(vector_data=coastline_shapefile)
+        vector_product = gpt.import_vector(vector_data=coastline_shapefile)
         
         # Apply custom land mask
-        masked_product = gpt.LandMask(
+        masked_product = gpt.land_mask(
             shoreline_extension=500,    # Extend coastline by 500m
             geometry_name="coastline",  # Geometry name from shapefile
             use_srtm=True,             # Use SRTM elevation data
@@ -257,7 +257,7 @@ def apply_land_sea_mask(input_product, coastline_shapefile=None):
         )
     else:
         # Use built-in coastline database
-        masked_product = gpt.LandMask(
+        masked_product = gpt.land_mask(
             use_srtm=True,
             land_mask=False  # Mask land areas
         )
@@ -324,19 +324,19 @@ def custom_cfar_detection(input_product, mask_shapefile, output_dir):
     
     if prod_type == "SEN":
         # Sentinel-1 preprocessing
-        deb_product = gpt.Deburst()
-        cal_product = gpt.Calibration(Pols=['VH'])
+        deb_product = gpt.deburst()
+        cal_product = gpt.calibration(Pols=['VH'])
         
         # Import land mask
-        vector_product = gpt.ImportVector(vector_data=mask_shapefile)
-        masked_product = gpt.LandMask()
+        vector_product = gpt.import_vector(vector_data=mask_shapefile)
+        masked_product = gpt.land_mask()
         
         start_product = masked_product
         
     elif prod_type == "CSK":  
         # COSMO-SkyMed preprocessing
-        ml_product = gpt.Multilook(nRgLooks=2, nAzLooks=2)
-        cal_product = gpt.Calibration(Pols=['HH'])
+        ml_product = gpt.multilook(nRgLooks=2, nAzLooks=2)
+        cal_product = gpt.calibration(Pols=['HH'])
         
         start_product = cal_product
     
@@ -348,7 +348,7 @@ def custom_cfar_detection(input_product, mask_shapefile, output_dir):
         gpt_det = GPT(product=start_product, outdir=output_dir)
         
         # Adaptive thresholding
-        at_product = gpt_det.AdaptiveThresholding(
+        at_product = gpt_det.adaptive_thresholding(
             background_window_m=800,  # Background estimation window
             guard_window_m=500,       # Guard band around targets
             target_window_m=50,       # Target detection window
@@ -356,7 +356,7 @@ def custom_cfar_detection(input_product, mask_shapefile, output_dir):
         )
         
         # Object discrimination
-        od_product = gpt_det.ObjectDiscrimination(
+        od_product = gpt_det.object_discrimination(
             min_target_m=35,   # Minimum target size (meters)
             max_target_m=500   # Maximum target size (meters)
         )
@@ -606,7 +606,7 @@ def extract_bands_to_geotiff(product_path, bands, output_dir):
     
     for band in bands:
         # Create subset with single band
-        band_product = gpt.Subset(
+        band_product = gpt.subset(
             loc=[0, 0],           # Full extent
             sourceBands=[band],
             idx=band.replace('_', ''),
@@ -829,8 +829,8 @@ def snap_to_science_workflow(input_product, output_dir):
     gpt = GPT(product=input_product, outdir=output_dir)
     
     # Get intensity products
-    cal_product = gpt.Calibration(Pols=['VV', 'VH'], output_complex=False)
-    ml_product = gpt.Multilook(nRgLooks=1, nAzLooks=4)
+    cal_product = gpt.calibration(Pols=['VV', 'VH'], output_complex=False)
+    ml_product = gpt.multilook(nRgLooks=1, nAzLooks=4)
     
     # Convert to GeoTIFF for science processing
     gpt.format = "GeoTIFF"
@@ -872,7 +872,7 @@ def safe_snap_processing(product_path, output_dir):
             raise FileNotFoundError(f"Product not found: {product_path}")
         
         # Execute processing with error checking
-        result = gpt.Calibration(Pols=['VV', 'VH'])
+        result = gpt.calibration(Pols=['VV', 'VH'])
         if not result:
             raise RuntimeError("Calibration failed")
         

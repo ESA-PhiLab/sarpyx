@@ -8,7 +8,6 @@ description: Use when asked to run, automate, preflight, validate, or summarize 
 Use this skill to autonomously run sarpyx processing after enough concrete inputs are known.
 The authoritative CLI surface is:
 
-- `uv run sarpyx worldsar ...`
 - `uv run sarpyx pipeline ...`
 
 Treat older examples such as `uv run sarpyx --input ...` as stale until `uv run sarpyx --help` proves otherwise.
@@ -30,7 +29,7 @@ python .agents/skills/sarpyx/scripts/preflight.py \
   --mode worldsar \
   --input /data/product.SAFE \
   --output /data/out \
-  --grid-path /data/grid.geojson \
+  --sequence-plan /data/sequence-plan.json \
   --gpt-path /opt/esa-snap/bin/gpt
 ```
 
@@ -38,13 +37,12 @@ Stop and ask for missing values when preflight reports blockers for input produc
 
 ## Route Requests
 
-- Use `sarpyx worldsar` for the normal single-product mission-aware workflow.
+- The former `sarpyx worldsar` command is retired; use `sarpyx pipeline` with an explicit recipe and frozen sequence plan.
 - Use `sarpyx pipeline` when the user names a recipe, wants product-type inference avoided, or needs master/slave inputs.
 - Built-in pipeline recipes are `s1_tops`, `s1_strip`, `tsx`, `csg`, `biomass`, `nisar`, and `s1_insar`.
 - `s1_insar` is double-product and needs `--master` and `--slave`; the other built-ins are single-product and need `--input`.
 - Use `--param NAME=VALUE` for recipe options; values are parsed as JSON when possible.
-- Use `--h5-to-zarr-only` only with `sarpyx worldsar`.
-- Use `scripts/snap_operator.py` when the user asks for any SNAP GPT operation/operator from `sarpyx/snapflow/op.py`, including operators not wrapped by `sarpyx pipeline` or `worldsar`.
+- Use `scripts/snap_operator.py` when the user asks for any SNAP GPT operation/operator from `sarpyx/snapflow/op.py`, including operators not wrapped by `sarpyx pipeline`.
 
 ## Full GPT Operator Coverage
 
@@ -59,20 +57,20 @@ Stop and ask for missing values when preflight reports blockers for input produc
 - You may create output directories and run processing after preflight is clean.
 - You may run `make validate-*`, Docker, SIF, and HPC upload targets only when the user explicitly asks for that operational class.
 - Do not delete existing products, prune Docker, publish packages, push images, or push SIFs unless the user explicitly asks for that exact action.
-- Prefer explicit `--output`, `--cuts-outdir`, `--grid-path`, `--gpt-path`, and `--snap-userdir` values for reproducibility.
+- Prefer explicit `--output`, `--cuts-outdir`, `--sequence-plan`, `--gpt-path`, and `--snap-userdir` values for reproducibility.
 - For SNAP-heavy jobs, start with conservative `--gpt-memory`, `--gpt-cache-size`, `--gpt-parallelism`, and `--gpt-timeout` values supplied by the user or project defaults.
 - For generic SNAP operators, first list or inspect the operator unless the user already provided exact `-S` sources and `-P` parameters.
 
 ## Command Shapes
 
-WorldSAR:
+Single-product pipeline:
 
 ```bash
-uv run sarpyx worldsar \
+uv run sarpyx pipeline s1_tops \
   --input /data/product.SAFE \
   --output /data/out \
   --cuts-outdir /data/out/tiles \
-  --grid-path /data/grid.geojson \
+  --sequence-plan /data/sequence-plan.json \
   --gpt-path /opt/esa-snap/bin/gpt
 ```
 
@@ -82,7 +80,7 @@ Single-product recipe:
 uv run sarpyx pipeline s1_tops \
   --input /data/product.SAFE \
   --output /data/out \
-  --grid-path /data/grid.geojson \
+  --sequence-plan /data/sequence-plan.json \
   --gpt-path /opt/esa-snap/bin/gpt
 ```
 

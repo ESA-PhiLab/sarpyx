@@ -172,9 +172,9 @@ gpt = GPT(product_path="input.zip",
           mode="MacOS")  # or "Ubuntu", None
 
 # Basic preprocessing chain
-cal_product = gpt.Calibration(Pols=['VV', 'VH'])
-deb_product = gpt.Deburst(Pols=['VV', 'VH'])
-ml_product = gpt.Multilook(nRgLooks=1, nAzLooks=4)
+cal_product = gpt.calibration(Pols=['VV', 'VH'])
+deb_product = gpt.deburst(Pols=['VV', 'VH'])
+ml_product = gpt.multilook(nRgLooks=1, nAzLooks=4)
 
 print(f"Final product: {ml_product}")
 ```
@@ -190,19 +190,19 @@ def preprocess_sentinel1(input_path, output_dir, polarizations=['VV', 'VH']):
     
     # Step 1: TOPSAR Deburst
     print("1. Debursting...")
-    deb_product = gpt.Deburst(Pols=polarizations)
+    deb_product = gpt.deburst(Pols=polarizations)
     if not deb_product:
         raise RuntimeError("Deburst failed")
     
     # Step 2: Radiometric Calibration
     print("2. Calibrating...")
-    cal_product = gpt.Calibration(Pols=polarizations, output_complex=True)
+    cal_product = gpt.calibration(Pols=polarizations, output_complex=True)
     if not cal_product:
         raise RuntimeError("Calibration failed")
     
     # Step 3: Multi-looking (optional)
     print("3. Multi-looking...")
-    ml_product = gpt.Multilook(nRgLooks=1, nAzLooks=4)
+    ml_product = gpt.multilook(nRgLooks=1, nAzLooks=4)
     
     return ml_product
 ```
@@ -215,10 +215,10 @@ def apply_land_mask(product_path, shapefile_path, output_dir):
     gpt = GPT(product_path=product_path, outdir=output_dir)
     
     # Import vector mask
-    vector_product = gpt.ImportVector(vector_data=shapefile_path)
+    vector_product = gpt.import_vector(vector_data=shapefile_path)
     
     # Apply land mask
-    masked_product = gpt.LandMask(
+    masked_product = gpt.land_mask(
         shoreline_extension=300,
         geometry_name="Buff_750",
         use_srtm=True,
@@ -238,10 +238,10 @@ def preprocess_cosmo_skymed(input_path, output_dir):
     gpt = GPT(product_path=input_path, outdir=output_dir)
     
     # Multi-looking first (CSK is already focused)
-    ml_product = gpt.Multilook(nRgLooks=2, nAzLooks=2)
+    ml_product = gpt.multilook(nRgLooks=2, nAzLooks=2)
     
     # Calibration
-    cal_product = gpt.Calibration(Pols=['HH'], output_complex=True)
+    cal_product = gpt.calibration(Pols=['HH'], output_complex=True)
     
     return cal_product
 ```
@@ -298,19 +298,19 @@ def advanced_ship_detection(product_path, mask_path, output_dir):
     
     if prod_type == "SEN":
         # Sentinel-1 preprocessing
-        deb_product = gpt.Deburst()
-        cal_product = gpt.Calibration(Pols=['VH'])
+        deb_product = gpt.deburst()
+        cal_product = gpt.calibration(Pols=['VH'])
         
         # Import and apply mask
-        vector_product = gpt.ImportVector(vector_data=mask_path)
-        masked_product = gpt.LandMask()
+        vector_product = gpt.import_vector(vector_data=mask_path)
+        masked_product = gpt.land_mask()
         
         start_product = masked_product
         
     elif prod_type == "CSK":
         # COSMO-SkyMed preprocessing
-        ml_product = gpt.Multilook(nRgLooks=2, nAzLooks=2)
-        cal_product = gpt.Calibration(Pols=['HH'])
+        ml_product = gpt.multilook(nRgLooks=2, nAzLooks=2)
+        cal_product = gpt.calibration(Pols=['HH'])
         start_product = cal_product
     
     # Adaptive thresholding
@@ -320,14 +320,14 @@ def advanced_ship_detection(product_path, mask_path, output_dir):
     for pfa in pfa_values:
         gpt_det = GPT(product=start_product, outdir=output_dir)
         
-        at_product = gpt_det.AdaptiveThresholding(
+        at_product = gpt_det.adaptive_thresholding(
             background_window_m=800,
             guard_window_m=500,
             target_window_m=50,
             pfa=pfa
         )
         
-        od_product = gpt_det.ObjectDiscrimination(
+        od_product = gpt_det.object_discrimination(
             min_target_m=35,
             max_target_m=500
         )

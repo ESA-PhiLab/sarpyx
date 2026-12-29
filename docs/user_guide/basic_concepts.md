@@ -201,7 +201,7 @@ from sarpyx.snapflow.engine import GPT
 
 gpt = GPT(product=product_path)
 # Terrain correction converts from sensor to geographic coordinates
-geocoded = gpt.TerrainCorrection(
+geocoded = gpt.terrain_correction(
     demName='SRTM 1Sec HGT',
     pixelSpacingInMeter=10.0
 )

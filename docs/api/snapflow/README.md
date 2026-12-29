@@ -24,10 +24,10 @@ gpt = GPT(
 )
 
 # Chain processing operations
-result = (gpt.Calibration(['VV', 'VH'])
-             .ThermalNoiseRemoval()
+result = (gpt.calibration(['VV', 'VH'])
+             .thermal_noise_removal()
              .Speckle_Filter()
-             .TerrainCorrection())
+             .terrain_correction())
 
 print(f"Processed product: {result}")
 ```
@@ -60,7 +60,7 @@ gpt = GPT(
 
 #### Calibration
 ```python
-gpt.Calibration(Pols=['VH'], output_complex=True)
+gpt.calibration(Pols=['VH'], output_complex=True)
 ```
 Applies radiometric calibration to convert digital numbers to backscatter coefficients.
 
@@ -71,21 +71,21 @@ Applies radiometric calibration to convert digital numbers to backscatter coeffi
 **Example:**
 ```python
 # Calibrate dual-pol data
-calibrated = gpt.Calibration(['VV', 'VH'], output_complex=False)
+calibrated = gpt.calibration(['VV', 'VH'], output_complex=False)
 
 # Calibrate maintaining complex format for interferometry
-calibrated_complex = gpt.Calibration(['VV'], output_complex=True)
+calibrated_complex = gpt.calibration(['VV'], output_complex=True)
 ```
 
 #### Thermal Noise Removal
 ```python
-gpt.ThermalNoiseRemoval()
+gpt.thermal_noise_removal()
 ```
 Removes thermal noise from Sentinel-1 data.
 
 #### Deburst (TOPSAR)
 ```python
-gpt.Deburst(Pols=['VH'])
+gpt.deburst(Pols=['VH'])
 ```
 Removes burst boundaries from TOPSAR data.
 
@@ -105,7 +105,7 @@ Applies speckle noise reduction.
 
 #### Terrain Correction
 ```python
-gpt.TerrainCorrection(demName='SRTM 3Sec', 
+gpt.terrain_correction(demName='SRTM 3Sec',
                      demResamplingMethod='BILINEAR_INTERPOLATION',
                      imgResamplingMethod='BILINEAR_INTERPOLATION',
                      pixelSpacingInMeter=10.0,
@@ -116,13 +116,13 @@ Applies geometric terrain correction and geocoding.
 **Parameters:**
 - `demName` (str): DEM to use ('SRTM 3Sec', 'SRTM 1Sec', 'ASTER 1sec GDEM')
 - `demResamplingMethod` (str): DEM resampling method
-- `imgResamplingMethod` (str): Image resampling method  
+- `imgResamplingMethod` (str): Image resampling method
 - `pixelSpacingInMeter` (float): Output pixel spacing
 - `nodataValueAtSea` (bool): Set nodata values over sea
 
 #### Multilook
 ```python
-gpt.Multilook(nRgLooks=1, nAzLooks=1)
+gpt.multilook(nRgLooks=1, nAzLooks=1)
 ```
 Applies spatial averaging to reduce speckle.
 
@@ -134,10 +134,10 @@ Applies spatial averaging to reduce speckle.
 
 #### Land-Sea Masking
 ```python
-gpt.LandMask(shoreline_extension=300, 
-             geometry_name="Buff_750", 
-             use_srtm=True, 
-             invert_geometry=True, 
+gpt.land_mask(shoreline_extension=300,
+             geometry_name="Buff_750",
+             use_srtm=True,
+             invert_geometry=True,
              land_mask=False)
 ```
 Applies land-sea masking using coastline data.
@@ -151,8 +151,8 @@ Applies land-sea masking using coastline data.
 
 #### CFAR Ship Detection
 ```python
-gpt.AdaptiveThresholding(background_window_m=800,
-                        guard_window_m=500, 
+gpt.adaptive_thresholding(background_window_m=800,
+                        guard_window_m=500,
                         target_window_m=50,
                         pfa=6.5)
 ```
@@ -166,7 +166,7 @@ Applies Constant False Alarm Rate (CFAR) detection for ships.
 
 #### Object Discrimination
 ```python
-gpt.ObjectDiscrimination(min_target_m=50, max_target_m=2000)
+gpt.object_discrimination(min_target_m=50, max_target_m=2000)
 ```
 Filters detected objects by size.
 
@@ -178,10 +178,10 @@ Filters detected objects by size.
 
 #### Subset
 ```python
-gpt.Subset(loc=[1000, 1000], 
+gpt.subset(loc=[1000, 1000],
            sourceBands=['Intensity_VV', 'Intensity_VH'],
            idx='01',
-           winSize=128, 
+           winSize=128,
            GeoCoords=False,
            copy_metadata=True)
 ```
@@ -197,7 +197,7 @@ Creates spatial subsets of the data.
 
 #### Vector Import
 ```python
-gpt.ImportVector(vector_data='path/to/shapefile.shp')
+gpt.import_vector(vector_data='path/to/shapefile.shp')
 ```
 Imports vector data for masking or analysis.
 
@@ -214,11 +214,11 @@ from sarpyx.snapflow.engine import GPT
 # Standard Sentinel-1 preprocessing workflow
 gpt = GPT(product='S1A_IW_SLC__1SDV.SAFE', outdir='output/')
 
-result = (gpt.Calibration(['VV', 'VH'], output_complex=False)
-             .ThermalNoiseRemoval()
-             .Deburst(['VV', 'VH'])
+result = (gpt.calibration(['VV', 'VH'], output_complex=False)
+             .thermal_noise_removal()
+             .deburst(['VV', 'VH'])
              .Speckle_Filter(filterSizeX=7, filterSizeY=7)
-             .TerrainCorrection(pixelSpacingInMeter=20))
+             .terrain_correction(pixelSpacingInMeter=20))
 
 print(f"Processed GRD product: {result}")
 ```
@@ -227,13 +227,13 @@ print(f"Processed GRD product: {result}")
 
 ```python
 # COSMO-SkyMed spotlight mode processing
-gpt = GPT(product='CSKS4_SCS_B_S2_08_HH.h5', 
-          outdir='output/', 
+gpt = GPT(product='CSKS4_SCS_B_S2_08_HH.h5',
+          outdir='output/',
           mode='Ubuntu')
 
-result = (gpt.Calibration(['HH'], output_complex=False)
+result = (gpt.calibration(['HH'], output_complex=False)
              .Speckle_Filter(filterSizeX=5, filterSizeY=5)
-             .TerrainCorrection(demName='SRTM 1Sec', 
+             .terrain_correction(demName='SRTM 1Sec',
                               pixelSpacingInMeter=5))
 ```
 
@@ -244,24 +244,24 @@ result = (gpt.Calibration(['HH'], output_complex=False)
 gpt = GPT(product='sentinel1_product.SAFE', outdir='ship_detection/')
 
 # Preprocessing
-preprocessed = (gpt.Calibration(['VV'])
-                   .ThermalNoiseRemoval()
-                   .Deburst(['VV'])
-                   .Calibration(['VV']))
+preprocessed = (gpt.calibration(['VV'])
+                   .thermal_noise_removal()
+                   .deburst(['VV'])
+                   .calibration(['VV']))
 
 # Apply land mask to focus on ocean areas
-land_masked = gpt.LandMask(land_mask=False,  # Create sea mask
+land_masked = gpt.land_mask(land_mask=False,  # Create sea mask
                           shoreline_extension=500,
                           use_srtm=True)
 
 # CFAR detection
-cfar_detected = gpt.AdaptiveThresholding(background_window_m=1000,
+cfar_detected = gpt.adaptive_thresholding(background_window_m=1000,
                                         guard_window_m=600,
                                         target_window_m=80,
                                         pfa=6.5)
 
 # Filter by ship size
-ships = gpt.ObjectDiscrimination(min_target_m=30, max_target_m=1000)
+ships = gpt.object_discrimination(min_target_m=30, max_target_m=1000)
 
 print(f"Ship detection results: {ships}")
 ```
@@ -272,7 +272,7 @@ print(f"Ship detection results: {ships}")
 # Process time series of SAR data
 product_dates = [
     'S1A_IW_SLC__20230101.SAFE',
-    'S1A_IW_SLC__20230113.SAFE', 
+    'S1A_IW_SLC__20230113.SAFE',
     'S1A_IW_SLC__20230125.SAFE'
 ]
 
@@ -280,11 +280,11 @@ processed_products = []
 
 for product in product_dates:
     gpt = GPT(product=product, outdir=f'output/{Path(product).stem}/')
-    
-    result = (gpt.Calibration(['VV', 'VH'])
-                 .Deburst(['VV', 'VH'])
-                 .TerrainCorrection(pixelSpacingInMeter=10))
-    
+
+    result = (gpt.calibration(['VV', 'VH'])
+                 .deburst(['VV', 'VH'])
+                 .terrain_correction(pixelSpacingInMeter=10))
+
     processed_products.append(result)
 
 print(f"Processed {len(processed_products)} products")
@@ -303,14 +303,14 @@ gpt = GPT(product='large_scene.SAFE', outdir='roi_processing/')
 
 for roi in areas_of_interest:
     # Create subset for each ROI
-    subset_result = gpt.Subset(
-        loc=[roi['lon'], roi['lat']], 
+    subset_result = gpt.subset(
+        loc=[roi['lon'], roi['lat']],
         sourceBands=['Intensity_VV', 'Intensity_VH'],
         idx=roi['name'],
         winSize=roi['size'],
         GeoCoords=True
     )
-    
+
     print(f"Processed {roi['name']}: {subset_result}")
 ```
 
@@ -323,7 +323,7 @@ from sarpyx.snapflow.engine import CFAR
 # Process single product with multiple thresholds
 result = CFAR(
     prod='sentinel1_product.SAFE',
-    mask_shp_path='coastline.shp', 
+    mask_shp_path='coastline.shp',
     mode='MacOS',
     Thresh=[6.5, 8.0, 10.0],  # Multiple PFA thresholds
     DELETE=True  # Clean up intermediate files
@@ -338,9 +338,9 @@ products = ['product1.SAFE', 'product2.SAFE', 'product3.SAFE']
 for product in products:
     try:
         gpt = GPT(product=product, outdir=f'batch_output/{Path(product).stem}/')
-        result = (gpt.Calibration(['VV', 'VH'])
-                     .ThermalNoiseRemoval()
-                     .TerrainCorrection())
+        result = (gpt.calibration(['VV', 'VH'])
+                     .thermal_noise_removal()
+                     .terrain_correction())
         print(f"✓ Processed: {product}")
     except Exception as e:
         print(f"✗ Failed: {product} - {e}")
@@ -361,7 +361,7 @@ GPT.GPT_PATHS = {
 # Processing parallelism settings
 GPT.DEFAULT_PARALLELISM = {
     'Ubuntu': 24,
-    'MacOS': 8, 
+    'MacOS': 8,
     'Windows': 8
 }
 ```
@@ -387,7 +387,7 @@ gpt.parallelism = 16
 gpt = GPT(product=product_path, outdir=output_dir)
 
 # GPT automatically prints executed commands
-result = gpt.Calibration(['VV'])
+result = gpt.calibration(['VV'])
 # Output: Executing: /path/to/gpt -q 8 -x -e -Ssource=... Calibration ...
 ```
 
@@ -395,7 +395,7 @@ result = gpt.Calibration(['VV'])
 
 ```python
 try:
-    result = gpt.TerrainCorrection()
+    result = gpt.terrain_correction()
     if result is None:
         print("Terrain correction failed")
         # Implement fallback processing
@@ -430,7 +430,7 @@ from sarpyx.sla import SubLookAnalysis
 
 # Preprocess with SNAP
 gpt = GPT(product='sentinel1.SAFE', outdir='preprocessed/')
-calibrated = gpt.Calibration(['VV'], output_complex=True)
+calibrated = gpt.calibration(['VV'], output_complex=True)
 
 # Apply SLA to preprocessed data
 sla = SubLookAnalysis(calibrated)
@@ -448,8 +448,8 @@ from sarpyx.science import indices
 
 # Preprocess dual-pol data
 gpt = GPT(product='sentinel1.SAFE', outdir='science_ready/')
-result = (gpt.Calibration(['VV', 'VH'])
-             .TerrainCorrection(pixelSpacingInMeter=10))
+result = (gpt.calibration(['VV', 'VH'])
+             .terrain_correction(pixelSpacingInMeter=10))
 
 # Load processed data and calculate vegetation indices
 vv_data = load_geotiff(result.replace('.dim', '_VV.tif'))
@@ -468,7 +468,7 @@ gpt = GPT(product=large_product, outdir=output_dir)
 gpt.parallelism = 32  # Use all available cores
 
 # Process in memory-efficient chunks
-result = gpt.TerrainCorrection(pixelSpacingInMeter=20)  # Lower resolution for speed
+result = gpt.terrain_correction(pixelSpacingInMeter=20)  # Lower resolution for speed
 ```
 
 ### Intermediate File Management
@@ -478,12 +478,12 @@ result = gpt.TerrainCorrection(pixelSpacingInMeter=20)  # Lower resolution for s
 gpt = GPT(product=product_path, outdir=temp_dir)
 
 try:
-    result = (gpt.Calibration(['VV'])
-                 .TerrainCorrection())
-    
+    result = (gpt.calibration(['VV'])
+                 .terrain_correction())
+
     # Copy final result to permanent location
     shutil.copy(result, final_output_dir)
-    
+
 finally:
     # Clean up temporary directory
     shutil.rmtree(temp_dir)

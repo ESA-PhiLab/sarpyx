@@ -6,8 +6,9 @@ For end-to-end command examples, start with [CLI Usage Examples](cli_examples.md
 inference is not desired, or when a recipe needs named inputs such as a
 master/slave pair.
 
-Use `sarpyx worldsar` for the opinionated single-product WorldSAR workflow.
-Use `sarpyx pipeline` when you want to choose the recipe yourself.
+The former `sarpyx worldsar` command has been retired. Use `sarpyx pipeline`
+with an explicit recipe, or use `plan-timeseries` followed by the planned
+pipeline/publication workflow for a frozen acquisition sequence.
 
 ## Built-In Pipelines
 
@@ -34,7 +35,7 @@ sarpyx pipeline s1_insar \
   --master /data/master.SAFE \
   --slave /data/slave.SAFE \
   --output /data/insar-out \
-  --grid-path /data/grid/grid_10km.geojson \
+  --sequence-plan /data/plans/sequence-plan.json \
   --cuts-outdir /data/insar-out/tiles \
   --gpt-path /opt/miniconda3/envs/sarpyx/opt/esa-snap/bin/gpt \
   --param selected_polarisations='["VV"]' \

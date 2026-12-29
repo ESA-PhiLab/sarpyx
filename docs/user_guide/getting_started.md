@@ -74,13 +74,13 @@ output_dir = "processed_data"
 gpt = GPT(product=product_path, outdir=output_dir)
 
 # Apply thermal noise removal
-gpt.ThermalNoiseRemoval()
+gpt.thermal_noise_removal()
 
 # Apply radiometric calibration
-calibrated = gpt.Calibration(outputSigmaBand=True)
+calibrated = gpt.calibration(outputSigmaBand=True)
 
 # Apply terrain correction
-terrain_corrected = gpt.TerrainCorrection(
+terrain_corrected = gpt.terrain_correction(
     demName='SRTM 1Sec HGT',
     pixelSpacingInMeter=10.0
 )
@@ -257,7 +257,7 @@ def process_sar_batch(input_dir, output_dir):
     for product in input_path.glob("*.zip"):
         try:
             gpt = GPT(product=str(product), outdir=str(output_path))
-            result = gpt.Calibration()
+            result = gpt.calibration()
             print(f"Processed: {product.name}")
         except Exception as e:
             print(f"Failed to process {product.name}: {e}")
@@ -274,8 +274,8 @@ def sar_processing_pipeline(product_path):
     
     # Step 1: SNAP preprocessing
     gpt = GPT(product=product_path, outdir="temp")
-    calibrated = gpt.Calibration()
-    corrected = gpt.TerrainCorrection()
+    calibrated = gpt.calibration()
+    corrected = gpt.terrain_correction()
     
     # Step 2: Sub-look analysis
     sla = SubLookAnalysis(corrected)

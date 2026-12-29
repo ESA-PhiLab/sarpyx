@@ -54,8 +54,8 @@ from sarpyx.snapflow.engine import GPT
 
 # Automated SNAP processing
 gpt = GPT(product="data/sample_s1_grd/S1A_IW_GRDH_1SDV.zip", outdir="output")
-calibrated = gpt.Calibration(outputSigmaBand=True)
-terrain_corrected = gpt.TerrainCorrection()
+calibrated = gpt.calibration(outputSigmaBand=True)
+terrain_corrected = gpt.terrain_correction()
 ```
 
 ### Vegetation Monitoring
@@ -118,7 +118,7 @@ def custom_sar_pipeline(input_path, output_dir):
     
     # Step 1: SNAP preprocessing
     gpt = GPT(product=input_path, outdir=output_dir)
-    calibrated = gpt.Calibration()
+    calibrated = gpt.calibration()
     
     # Step 2: Sub-look analysis
     sla = SubLookAnalysis(calibrated)

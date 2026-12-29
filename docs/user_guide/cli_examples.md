@@ -2,11 +2,9 @@
 
 The installed CLI surface is:
 
-- `sarpyx worldsar`
 - `sarpyx pipeline`
 - `sarpyx publish-timeseries`
 - `sarpyx verify-timeseries`
-- `sarpyx-worldsar`
 - `sarpyx-pipeline`
 
 Use `uv run` before the command when working from the repository without activating the environment.
@@ -15,7 +13,6 @@ Use `uv run` before the command when working from the repository without activat
 
 ```bash
 uv run sarpyx --help
-uv run sarpyx worldsar --help
 uv run sarpyx pipeline --help
 uv run sarpyx pipeline --list
 ```
@@ -32,74 +29,31 @@ Built-in pipeline recipes:
 | `nisar` | `--input` |
 | `s1_insar` | `--master` and `--slave` |
 
-## WorldSAR Single Product
+## Frozen-Plan Acquisition Workflow
 
-Run the mission-aware WorldSAR workflow when you want product inference, SNAP preprocessing, tiling, and sarpyx outputs in one command.
-
-```bash
-uv run sarpyx worldsar \
-  --input /data/S1A_IW_SLC_1SDV_PRODUCT.SAFE \
-  --output /data/out/worldsar \
-  --cuts-outdir /data/out/worldsar/tiles \
-  --grid-path /data/grid/grid_10km.geojson \
-  --gpt-path /opt/esa-snap/bin/gpt \
-  --snap-userdir /data/out/.snap \
-  --gpt-memory 16G \
-  --gpt-cache-size 8G \
-  --gpt-parallelism 6
-```
-
-Use the installed compatibility shim the same way:
+Plan source membership and official cells before executing an acquisition. The
+frozen plan, not a mutable grid registry, is the worker's execution authority.
 
 ```bash
-sarpyx-worldsar \
+sarpyx plan-timeseries \
+  --database /data/source/database.parquet \
+  --pairs /data/source/pairs.parquet \
+  --grid-registry /data/grid/major-tom.parquet \
+  --modality-id S1_631 \
+  --output /data/task/sequence-plan.json
+
+sarpyx pipeline s1_tops \
   --input /data/product.SAFE \
-  --output /data/out/worldsar \
-  --grid-path /data/grid/grid_10km.geojson \
-  --gpt-path "$GPT_PATH"
-```
-
-## Sentinel-1 TOPS Options
-
-Limit preprocessing to one swath or burst range when you need a smaller run.
-
-```bash
-uv run sarpyx worldsar \
-  --input /data/S1A_IW_SLC_1SDV_PRODUCT.SAFE \
-  --output /data/out/iw2 \
-  --grid-path /data/grid/grid_10km.geojson \
+  --output /data/task/run \
+  --cuts-outdir /data/task/run/tiles \
+  --sequence-plan /data/task/sequence-plan.json \
   --gpt-path "$GPT_PATH" \
-  --sentinel-swath IW2 \
-  --sentinel-first-burst 3 \
-  --sentinel-last-burst 8 \
-  --sentinel-subap-decompositions 2 4
+  --param timeseries_output=true
 ```
 
-## Reuse Existing Intermediates
-
-When BEAM-DIMAP intermediates already exist, skip preprocessing and run tiling from them.
-
-```bash
-uv run sarpyx worldsar \
-  --input /data/product.SAFE \
-  --output /data/out/reuse \
-  --grid-path /data/grid/grid_10km.geojson \
-  --gpt-path "$GPT_PATH" \
-  --skip-preprocessing
-```
-
-## Convert H5 Tiles to Zarr
-
-Use `--h5-to-zarr-only` for an existing H5 tile.
-
-```bash
-uv run sarpyx worldsar \
-  --input /data/tiles/tile_001.h5 \
-  --output /data/tiles/tile_001.zarr \
-  --h5-to-zarr-only \
-  --overwrite-zarr \
-  --zarr-chunk-size 256 256
-```
+Set recipe parameters with repeated `--param NAME=VALUE` options. Product mode
+is inferred from product metadata; the retired `worldsar` command and old
+`--grid-path` option are not supported.
 
 ## Publish WorldSAR Timeseries
 
@@ -113,25 +67,22 @@ sarpyx publish-timeseries \
   --tiles /data/task/run/tiles \
   --run-dir /data/task/run \
   --dataset /data/task/02-GSLC \
-  --database /data/source-memberships/database.parquet \
-  --pairs /data/source-memberships/pairs.parquet \
-  --grid /data/grid/grid_10km.geojson \
   --kind acquisition \
   --product /data/input/product.SAFE \
-  --run-id task-run
+  --sequence-plan /data/task/sequence-plan.json
 
 sarpyx verify-timeseries /data/task/02-GSLC
+sarpyx verify-timeseries /data/task/02-GSLC --write-checksums
 ```
 
 For a pair, use `--kind pair`, two ordered `--product` arguments (reference
-first, secondary second), and `--swath IW1` (or IW2/IW3). The same flags can be
-used through `python -m sarpyx.cli.main publish-timeseries`.
+first, secondary second), and `--swath IW1` (or IW2/IW3).
 
-The source membership tables remain read-only. Sarpyx collects SAFE/DIMAP
-metadata, applies source memberships, packages observation arrays and shared
-terrain, writes flat sidecars and indexes, and finalizes checksums under an
-exclusive publication lock. Strict verification detects missing, modified and
-unexpected files.
+The frozen sequence plan contains the resolved source membership. Sarpyx
+collects SAFE/DIMAP metadata, packages observation arrays and shared terrain,
+and writes flat metadata and indexes under an exclusive publication lock.
+Checksum inventories are created or refreshed explicitly with
+`--write-checksums`; verification detects missing, modified and unexpected files.
 
 **Successful publication removes this run's native tile copies.** Native tiles
 are retained if finalization fails. `--discard-intermediates` additionally
@@ -140,46 +91,19 @@ Inputs and shared caches are not removed. Use a fresh dataset root for
 incompatible processing/layout versions; publication is serialized but is not a
 multi-file transaction.
 
-The supported Python API returns an in-memory publication summary:
-
-```python
-from sarpyx.utils.timeseries_publication import PublicationOptions, publish
-
-summary = publish(PublicationOptions(
-    tiles="/data/task/run/tiles",
-    run_dir="/data/task/run",
-    dataset="/data/task/02-GSLC",
-    database="/data/source-memberships/database.parquet",
-    pairs="/data/source-memberships/pairs.parquet",
-    grid="/data/grid/grid_10km.geojson",
-    kind="acquisition",
-    product=("/data/input/product.SAFE",),
-    run_id="task-run",
-))
-```
-
 ## Explicit Single-Product Pipeline
 
-Use `sarpyx pipeline` when you want to choose the recipe yourself instead of relying on WorldSAR product inference.
+Use `sarpyx pipeline` when you want to choose the recipe yourself using metadata-derived product inference.
 
 ```bash
 uv run sarpyx pipeline s1_tops \
   --input /data/product.SAFE \
   --output /data/out/s1_tops \
-  --grid-path /data/grid/grid_10km.geojson \
+  --sequence-plan /data/task/sequence-plan.json \
   --cuts-outdir /data/out/s1_tops/tiles \
   --gpt-path "$GPT_PATH" \
   --param sentinel_swath=IW2 \
   --param selected_polarisations='["VV"]'
-```
-
-The standalone entry point is equivalent:
-
-```bash
-sarpyx-pipeline s1_tops \
-  --input /data/product.SAFE \
-  --output /data/out/s1_tops \
-  --gpt-path "$GPT_PATH"
 ```
 
 ## Sentinel-1 InSAR Pipeline
@@ -191,7 +115,7 @@ uv run sarpyx pipeline s1_insar \
   --master /data/master.SAFE \
   --slave /data/slave.SAFE \
   --output /data/out/insar \
-  --grid-path /data/grid/grid_10km.geojson \
+  --sequence-plan /data/task/sequence-plan.json \
   --cuts-outdir /data/out/insar/tiles \
   --gpt-path "$GPT_PATH" \
   --param selected_polarisations='["VV"]' \

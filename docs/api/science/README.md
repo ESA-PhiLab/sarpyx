@@ -320,8 +320,8 @@ from sarpyx.science import indices
 
 # Process with SNAP
 gpt = GPT(product=sentinel1_path, outdir=output_dir)
-calibrated = gpt.Calibration(['VV', 'VH'])
-terrain_corrected = gpt.TerrainCorrection()
+calibrated = gpt.calibration(['VV', 'VH'])
+terrain_corrected = gpt.terrain_correction()
 
 # Load processed data and calculate indices
 vv_data = load_snap_output(terrain_corrected, 'VV')

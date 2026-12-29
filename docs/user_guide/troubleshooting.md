@@ -469,7 +469,7 @@ if debug_snap_command(gpt):
 2. **Process Smaller Subsets**:
    ```python
    # Process geographic subsets
-   subset_product = gpt.Subset(
+   subset_product = gpt.subset(
        loc=[lon, lat],
        sourceBands=['Intensity_VV'],
        idx="small",

@@ -154,13 +154,13 @@ def custom_workflow_example(input_file, output_dir):
     gpt = GPT(product=input_file, outdir=output_dir)
     
     print("Step 1: Apply orbit file...")
-    gpt.ApplyOrbitFile()
+    gpt.apply_orbit_file()
     
     print("Step 2: Remove thermal noise...")
-    gpt.ThermalNoiseRemoval()
+    gpt.thermal_noise_removal()
     
     print("Step 3: Radiometric calibration...")
-    calibrated = gpt.Calibration(
+    calibrated = gpt.calibration(
         outputSigmaBand=True,
         outputBetaBand=False,
         outputGammaBand=False
@@ -174,20 +174,20 @@ def custom_workflow_example(input_file, output_dir):
     )
     
     print("Step 5: Terrain correction...")
-    geocoded = gpt.TerrainCorrection(
+    geocoded = gpt.terrain_correction(
         demName='SRTM 3Sec',
         pixelSpacingInMeter=10.0
     )
     
     print("Step 6: Convert to dB...")
-    final_product = gpt.LinearToFromdB(
+    final_product = gpt.linear_to_from_db(
         sourceProduct=geocoded,
         nodataValueAtSource=0.0
     )
     
     # Save final product
     output_file = os.path.join(output_dir, "processed_product.dim")
-    gpt.Write(
+    gpt.write(
         sourceProduct=final_product,
         file=output_file,
         formatName='BEAM-DIMAP'
@@ -267,7 +267,7 @@ def advanced_snap_operations(input_file, output_dir):
         gpt.TOPSAR_Deburst()
         
         # Multilooking
-        multilooked = gpt.Multilook(
+        multilooked = gpt.multilook(
             nRgLooks=5,
             nAzLooks=1,
             outputIntensity=True,
@@ -276,7 +276,7 @@ def advanced_snap_operations(input_file, output_dir):
         
         # Polarimetric processing (if dual-pol)
         try:
-            pol_params = gpt.PolarimetricParameters(
+            pol_params = gpt.polarimetric_parameters(
                 parameters=['Sigma0_VV_db', 'Sigma0_VH_db']
             )
             print("✓ Polarimetric parameters computed")

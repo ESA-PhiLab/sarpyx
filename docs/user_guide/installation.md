@@ -66,7 +66,7 @@ Verify the installation:
 ```bash
 gpt -h
 sarpyx --help
-sarpyx worldsar --help
+sarpyx pipeline --help
 sarpyx pipeline --help
 ```
 
@@ -85,7 +85,7 @@ If SNAP is installed outside conda, set `GPT_PATH` explicitly. It must point to 
 ```bash
 export GPT_PATH=/Applications/esa-snap/bin/gpt
 export SNAP_USERDIR="$PWD/.snap"
-sarpyx worldsar --help
+sarpyx pipeline --help
 "$GPT_PATH" --help
 ```
 
@@ -132,7 +132,7 @@ docker run --rm \
   -v "$PWD/grid:/workspace/grid:ro" \
   -e GRID_PATH=/workspace/grid/my_region.geojson \
   sirbastiano94/sarpyx:latest \
-  sarpyx worldsar --help
+  sarpyx pipeline --help
 ```
 
 ## Verify the Installation
@@ -142,7 +142,7 @@ Run the checks that match your setup:
 ```bash
 uv run python -c "import sarpyx; print(sarpyx.__version__)"
 uv run sarpyx --help
-uv run sarpyx worldsar --help
+uv run sarpyx pipeline --help
 uv run sarpyx pipeline --list
 ```
 
@@ -151,10 +151,10 @@ For SNAP-backed runs:
 ```bash
 test -x "$GPT_PATH"
 "$GPT_PATH" --help
-sarpyx worldsar \
+sarpyx pipeline s1_tops \
   --input /data/product.SAFE \
   --output /tmp/sarpyx-check \
-  --grid-path /data/grid.geojson \
+  --sequence-plan /data/sequence-plan.json \
   --gpt-path "$GPT_PATH" \
   --help
 ```
