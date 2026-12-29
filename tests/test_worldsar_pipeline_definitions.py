@@ -231,12 +231,13 @@ def test_declared_insar_runtime_executes_recipe(monkeypatch, tmp_path: Path):
     monkeypatch.setattr("sarpyx.snapflow.insar.GPT", FakeGPT)
 
     def unwrap(gpt, source, mode, workdir, *, single_tile, tile_overlap, tile_size,
-               max_single_tile_pixels, coherence_floor):
+               max_single_tile_pixels, min_region_size, coherence_floor):
         assert not single_tile
         assert coherence_floor is None
         assert tile_overlap == 160
         assert tile_size == 3000
         assert max_single_tile_pixels == 6_000_000
+        assert min_region_size == 1000
         calls.append((mode, source.name))
         return {mode: workdir / f"{mode}.hdr"}
 

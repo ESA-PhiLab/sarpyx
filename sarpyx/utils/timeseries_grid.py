@@ -218,6 +218,19 @@ class OfficialCellGrid:
     def crs(self):
         return pyproj.CRS.from_epsg(self.epsg)
 
+    def matches_crs(self, crs):
+        """Accept equivalent SNAP UTM definitions without swapping raster axes."""
+        source = pyproj.CRS.from_user_input(crs)
+        target = self.crs
+        # SNAP Auto UTM can differ in base-geographic axis metadata even when
+        # PROJ resolves the same projected CRS. Raster axes/units must still
+        # agree: ignoring a projected northing/easting swap would relabel data.
+        return source.equals(target, ignore_axis_order=True) and [
+            (axis.direction, axis.unit_conversion_factor) for axis in source.axis_info
+        ] == [
+            (axis.direction, axis.unit_conversion_factor) for axis in target.axis_info
+        ]
+
     @property
     def resolution(self):
         return 10.0
@@ -240,7 +253,7 @@ class OfficialCellGrid:
                         tolerance=1e-7):
         if cell_id is not None and str(cell_id) != self.grid_cell:
             raise ValueError("Raster cell ID differs from official grid")
-        if pyproj.CRS.from_user_input(crs) != self.crs:
+        if not self.matches_crs(crs):
             raise ValueError("Raster CRS differs from official grid")
         if tuple(shape[-2:]) != (self.height, self.width):
             raise ValueError("Raster shape differs from official grid")

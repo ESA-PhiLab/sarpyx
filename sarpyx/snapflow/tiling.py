@@ -83,7 +83,7 @@ def _cut_single_tile(rect, product_path, cuts_dir, product_mode, gpt_memory, gpt
             epsg = grid.epsg
             utm_bbox = grid.bounds
             source_crs = pyproj.CRS.from_wkt(_read_crs_wkt(product_path))
-            if source_crs != grid.crs:
+            if not grid.matches_crs(source_crs):
                 raise ValueError(f"Source raster CRS differs from official cell {grid.grid_cell}")
             region = _utm_bbox_to_pixel_region(
                 utm_bbox, _read_geotransform(product_path), strict=True,

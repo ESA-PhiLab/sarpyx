@@ -86,8 +86,13 @@ def test_zarr_writer_promotes_stage_only_after_success(monkeypatch: pytest.Monke
     assert list(tmp_path.glob(".tile-a.tmp-*.zarr")) == []
 
 
-def test_cut_single_tc_tile_to_zarr_from_dimap(tmp_path: Path) -> None:
-    dim_path = _write_synthetic_tc_dimap(tmp_path / "TC.dim")
+@pytest.mark.parametrize("snap_auto_utm", [False, True])
+def test_cut_single_tc_tile_to_zarr_from_dimap(tmp_path: Path, snap_auto_utm) -> None:
+    crs_wkt = (
+        (Path(__file__).parent / "data/snap_auto_utm_zone33.wkt").read_text()
+        if snap_auto_utm else None
+    )
+    dim_path = _write_synthetic_tc_dimap(tmp_path / "TC.dim", crs_wkt=crs_wkt)
     cuts_dir = tmp_path / "tiles" / "S1_TEST.SAFE"
     grid = OfficialCellGrid.from_record({
         "grid_cell": "tile-tc",
@@ -112,6 +117,13 @@ def test_cut_single_tc_tile_to_zarr_from_dimap(tmp_path: Path) -> None:
     assert result["status"] == "success"
     assert result["tile"] == "tile-tc"
     assert (cuts_dir / "tile-tc.zarr").exists()
+
+    from sarpyx.snapflow.raster import _write_tile_subsets_from_dim_rectangles
+
+    written = _write_tile_subsets_from_dim_rectangles(
+        dim_path, [grid], tmp_path / "batch", tile_writer="zarr", pre_write_hook=hook,
+    )
+    assert written == {tmp_path / "batch/tile-tc.zarr"}
 
 
 def test_validate_worldsar_zarr_tile_accepts_declared_250_chunks(tmp_path: Path) -> None:
@@ -217,11 +229,13 @@ def test_zarr_features_match_full_raster_at_tile_boundary(tmp_path: Path) -> Non
     np.testing.assert_array_equal(root["bands"]["Sigma0_VH"][:], arrays["Sigma0_VH"][7:55, :56])
 
 
-def _write_synthetic_tc_dimap(dim_path: Path, *, three_looks: bool = False) -> Path:
+def _write_synthetic_tc_dimap(
+    dim_path: Path, *, three_looks: bool = False, crs_wkt: str | None = None,
+) -> Path:
     data_dir = dim_path.with_suffix(".data")
     data_dir.mkdir(parents=True)
     data = np.arange(128 * 128, dtype=np.float32).reshape(128, 128)
-    crs_wkt = pyproj.CRS.from_epsg(32633).to_wkt()
+    crs_wkt = crs_wkt or pyproj.CRS.from_epsg(32633).to_wkt()
     _write_envi_band(data_dir / "Sigma0_VH.img", data, crs_wkt)
     _write_envi_band(data_dir / "i_IW1_VH_SA1.img", np.ones((128, 128), dtype=np.float32), crs_wkt)
     _write_envi_band(data_dir / "q_IW1_VH_SA1.img", np.full((128, 128), 0.25, dtype=np.float32), crs_wkt)

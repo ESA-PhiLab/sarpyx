@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Any, Sequence
 from xml.etree.ElementTree import ParseError
 
@@ -198,15 +197,15 @@ def run_insar_step(ctx: InSARContext, step: PipelineStep):
         return _require(gpt.topo_phase_removal(**_clean_params(params)), gpt, "TopoPhaseRemoval")
     if step.name == "SnaphuUnwrap":
         from sarpyx.snapflow.snaphu import (
-            MAX_SINGLE_TILE_PIXELS, SOLVER_TILE_OVERLAP, SOLVER_TILE_SIZE, merge_unwrapped, unwrap,
+            MAX_SINGLE_TILE_PIXELS, SOLVER_MIN_REGION_SIZE, SOLVER_TILE_OVERLAP,
+            SOLVER_TILE_SIZE, merge_unwrapped, unwrap, unwrapping_workspace,
         )
 
         deformation = Path(_source(ctx, source_ref))
         topographic = Path(_source(ctx, params["topographic_ref"]))
         filter_alpha = params.get("filter_alpha")
         single_tile = params.get("single_tile", False)
-        with TemporaryDirectory(prefix="snaphu-", dir=gpt.outdir) as workdir:
-            workdir = Path(workdir)
+        with unwrapping_workspace(gpt.outdir) as workdir:
             phases = {}
             for mode, source in (("TOPO", topographic), ("DEFO", deformation)):
                 solve_source = source
@@ -217,6 +216,8 @@ def run_insar_step(ctx: InSARContext, step: PipelineStep):
                     ), filter_gpt, "GoldsteinPhaseFiltering"))
                 phases.update(unwrap(gpt, solve_source, mode, workdir, single_tile=single_tile,
                                       coherence_floor=params.get("coherence_floor"),
+                                     min_region_size=params.get("min_region_size",
+                                                                SOLVER_MIN_REGION_SIZE),
                                      tile_overlap=params.get("tile_overlap", SOLVER_TILE_OVERLAP),
                                      tile_size=params.get("tile_size", SOLVER_TILE_SIZE),
                                      max_single_tile_pixels=params.get("max_single_tile_pixels",

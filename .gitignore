@@ -44,6 +44,7 @@ data/
 /tests/data/*
 !tests/data/major_tom_pixel10m_fixture.json
 !tests/data/major_tom_snap_probe_20261222.json
+!tests/data/snap_auto_utm_zone33.wkt
 decoded_data/
 focused_data/
 compressed_data/

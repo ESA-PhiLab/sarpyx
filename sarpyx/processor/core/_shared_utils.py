@@ -12,7 +12,6 @@ from typing import Any, Callable
 from zipfile import ZipFile
 
 import numpy as np
-import psutil
 
 
 def timing_decorator_factory(is_enabled: Callable[[], bool]):
@@ -30,12 +29,16 @@ def timing_decorator_factory(is_enabled: Callable[[], bool]):
 
 
 def print_memory() -> None:
+    import psutil
+
     print(f"RAM memory usage: {psutil.virtual_memory().percent}%")
 
 
 def flush_mem(func: Callable) -> Callable:
     @wraps(func)
     def wrapper(*args, **kwargs):
+        import psutil
+
         initial_memory = psutil.virtual_memory().percent
         result = func(*args, **kwargs)
         gc.collect()

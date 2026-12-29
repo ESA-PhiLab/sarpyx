@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from sarpyx.snapflow.runtime import PipelineStep
+from sarpyx.snapflow.snaphu import MAX_SINGLE_TILE_PIXELS, SOLVER_MIN_REGION_SIZE
 from sarpyx.utils.timeseries_grid import snap_grid_alignment_params
 
 DEFAULT_ORBIT_TYPE = "Sentinel Precise (Auto Download)"
@@ -33,7 +34,8 @@ def steps(
     snaphu_single_tile: bool = False,
     snaphu_tile_overlap: int = 160,
     snaphu_tile_size: int = 3000,
-    snaphu_max_single_tile_pixels: int = 6_000_000,
+    snaphu_max_single_tile_pixels: int = MAX_SINGLE_TILE_PIXELS,
+    snaphu_min_region_size: int = SOLVER_MIN_REGION_SIZE,
     img_resampling_method: str = "BILINEAR_INTERPOLATION",
     unwrapped_resampling_method: str = "BILINEAR_INTERPOLATION",
     timeseries_grid_resolution: float = DEFAULT_PIXEL_SPACING_M,
@@ -56,6 +58,9 @@ def steps(
     pixels. Larger windows use overlapping tiles, up to snaphu_tile_size per
     axis and the same pixel budget per tile. The budget is configurable;
     zero disables the preference for one tile and the per-tile pixel limit.
+    For tiled assembly, snaphu_min_region_size sets SNAPHU's MINREGIONSIZE
+    (default 1000 pixels) to limit secondary-network fragmentation. This
+    merges assembly regions without resampling the input or dropping pixels.
     img_resampling_method selects the kernel for regular SAR bands;
     unwrapped_resampling_method selects the phase kernel. With a SNAPHU
     coherence floor, all bands use that kernel in ordinary terrain correction.
@@ -75,6 +80,8 @@ def steps(
         raise ValueError("snaphu_tile_overlap must be positive and smaller than snaphu_tile_size")
     if snaphu_max_single_tile_pixels != 0 and snaphu_max_single_tile_pixels < (snaphu_tile_overlap + 1)**2:
         raise ValueError("snaphu_max_single_tile_pixels is too small for the requested overlap")
+    if type(snaphu_min_region_size) is not int or snaphu_min_region_size < 1:
+        raise ValueError("snaphu_min_region_size must be a positive integer")
     if unwrapped_resampling_method not in {"BILINEAR_INTERPOLATION", "BISINC_21_POINT_INTERPOLATION"}:
         raise ValueError("Unwrapped phase resampling must be bilinear or bisinc21")
     split_params = {
@@ -167,7 +174,8 @@ def steps(
              "filter_alpha": snaphu_filter_alpha, "coherence_floor": snaphu_coherence_floor,
              "single_tile": snaphu_single_tile,
              "tile_overlap": snaphu_tile_overlap, "tile_size": snaphu_tile_size,
-             "max_single_tile_pixels": snaphu_max_single_tile_pixels},
+             "max_single_tile_pixels": snaphu_max_single_tile_pixels,
+             "min_region_size": snaphu_min_region_size},
             "topo_with_unwrapped",
         ),
         PipelineStep(

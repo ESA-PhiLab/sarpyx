@@ -256,7 +256,7 @@ def _write_tile_subsets_from_dim_rectangles(
     subsets = []
     for grid in cells:
         tile_name = grid.grid_cell
-        if source_crs != grid.crs:
+        if not grid.matches_crs(source_crs):
             raise ValueError(f"Source raster CRS differs from official cell {grid.grid_cell}")
         region = _utm_bbox_to_pixel_region(grid.bounds, geotransform, strict=True)
         col, row, width, height = (int(value) for value in region.split(","))

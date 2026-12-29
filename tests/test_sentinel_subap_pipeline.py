@@ -25,6 +25,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 merge_iq_into_pdec = _merge_iq_into_pdec
 
 
+@pytest.mark.parametrize("satellite", ["S1A", "S1B", "S1C", "S1D"])
+@pytest.mark.parametrize("parent", [".", "base-NISAR_1370", "TSX-reference", "BIOMASS-aoi"])
+def test_sentinel_product_mode_inference_accepts_all_current_platforms(satellite, parent):
+    from sarpyx.snapflow.product import infer_product_mode
+
+    product = Path(parent) / f"{satellite}_IW_SLC__1SDV_20260721T045035_20260721T045102_003767_006C26_4F0B.SAFE"
+    assert infer_product_mode(product) == "S1TOPS"
+
+
 def _sentinel_post_chain(
     op, product_path, orbit_type="Sentinel Precise (Auto Download)",
     orbit_continue_on_fail=False, sentinel_tc_source_band=None,

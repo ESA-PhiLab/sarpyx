@@ -7,9 +7,9 @@ import re
 import signal
 import shutil
 import subprocess
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, mkdtemp
 from time import perf_counter
 from xml.etree import ElementTree as ET
 
@@ -23,6 +23,21 @@ from sarpyx.utils.timeseries import normalize_pair_band_name
 SOLVER_TILE_SIZE = 3000
 SOLVER_TILE_OVERLAP = 160
 MAX_SINGLE_TILE_PIXELS = 6_000_000
+# Avoid excessive fragmentation of the secondary network during tile assembly.
+SOLVER_MIN_REGION_SIZE = 1000
+
+
+@contextmanager
+def unwrapping_workspace(parent):
+    """Keep failed exports for diagnosis only; new jobs never resume them."""
+    directory = Path(mkdtemp(prefix="snaphu-", dir=parent))
+    try:
+        yield directory
+    except BaseException:
+        print(f"SNAPHU failed; retaining solver workspace: {directory}", flush=True)
+        raise
+    else:
+        shutil.rmtree(directory)
 
 
 def solver_grid(height, width, *, single_tile, tile_size, tile_overlap, max_single_tile_pixels):
@@ -142,6 +157,7 @@ def unwrap(
     tile_overlap: int = SOLVER_TILE_OVERLAP,
     tile_size: int = SOLVER_TILE_SIZE,
     max_single_tile_pixels: int = MAX_SINGLE_TILE_PIXELS,
+    min_region_size: int = SOLVER_MIN_REGION_SIZE,
     coherence_floor: float | None = None,
 ) -> dict[str, Path]:
     """Export one phase/coherence pair per polarization and return ENVI outputs."""
@@ -185,6 +201,11 @@ def unwrap(
         if len(configs) != 1:
             raise RuntimeError(f"Expected one SNAP SNAPHU configuration in {export}, got {configs}")
         config = configs[0]
+        if rows * cols > 1:
+            # Native SNAPHU control: merge small assembly regions, not raster
+            # pixels. The solver's wrapped phase/coherence and mask are unchanged.
+            with config.open("a") as stream:
+                stream.write(f"\nMINREGIONSIZE {min_region_size}\n")
         wrapped = config.parent / f"{phase}.snaphu.img"
         correlation = config.parent / f"{corr}.snaphu.img"
         # SNAP's writer uses .snaphu.img; derive the output from its config.
