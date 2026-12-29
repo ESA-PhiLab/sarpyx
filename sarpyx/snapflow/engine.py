@@ -6,6 +6,7 @@ various operators like calibration, terrain correction, and subsetting.
 """
 
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -324,6 +325,7 @@ class GPT:
                 stderr=subprocess.PIPE,
                 text=True,
                 bufsize=1,
+                start_new_session=(os.name == "posix"),
             )
             stdout_thread = threading.Thread(target=stream_pipe, args=(process.stdout, sys.stdout, stdout_chunks))
             stderr_thread = threading.Thread(target=stream_pipe, args=(process.stderr, sys.stderr, stderr_chunks))
@@ -332,7 +334,16 @@ class GPT:
             try:
                 self.last_returncode = process.wait(timeout=self.timeout)
             except subprocess.TimeoutExpired:
-                process.kill()
+                # The shell, isolation wrapper and JVM are one owned process
+                # group. Killing only the shell leaves the JVM holding pipes
+                # open, so the reader joins can outlive the timeout indefinitely.
+                if os.name == "posix":
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    process.kill()
                 self.last_returncode = process.wait()
                 stdout_thread.join()
                 stderr_thread.join()

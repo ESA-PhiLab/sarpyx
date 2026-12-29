@@ -1,5 +1,9 @@
 import shlex
 import sys
+import os
+import time
+
+import pytest
 
 from sarpyx.snapflow.engine import GPT
 
@@ -60,3 +64,23 @@ def test_last_error_summary_keeps_end_of_long_stderr(tmp_path):
     assert len(summary) == 100
     assert summary.startswith("returncode=1; stderr=[...truncated...] ")
     assert summary.endswith("OperatorException: final failure detail")
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group timeout")
+def test_timeout_kills_wrapper_and_descendants_holding_output_pipes(tmp_path):
+    gpt = _gpt_for_command(tmp_path)
+    gpt.timeout = 0.5
+    child = "import time; time.sleep(5); print('descendant outlived timeout', flush=True)"
+    parent = (
+        "import subprocess,sys,time; "
+        f"subprocess.Popen([sys.executable, '-c', {child!r}]); "
+        "print('parent started', flush=True); time.sleep(5)"
+    )
+    gpt.current_cmd = [sys.executable, "-c", shlex.quote(parent)]
+    started = time.monotonic()
+    assert gpt._execute_command() is False
+    assert time.monotonic() - started < 3
+    assert gpt.last_returncode < 0
+    assert "parent started" in gpt.last_stdout
+    assert "descendant outlived" not in gpt.last_stdout
+    assert "timed out after 0.5s" in gpt.last_stderr

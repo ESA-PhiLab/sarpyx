@@ -64,6 +64,34 @@ configurable through `snaphu_tile_size`, `snaphu_tile_overlap` and
 Jobs never resume them. The WORLDSAR worker requires a fresh run directory,
 while existing downloaded products can be reused.
 
+Timeseries publication preserves the native acquisition coverage-class band as
+`geometry/radar_support`: `0` = contiguous coverage gap, `1` = measured radar
+support, `2` = sparse missing samples. It is float32 so unproduced slots can
+remain NaN; `availability/geometry/radar_support` distinguishes those slots.
+This geometric classification is separate from the per-polarization
+`finite_support` science mask. Publication validates every native tile's
+chunks, bands and required pair unwrap fields before creating shared stores.
+Unknown science bands still fail explicitly. Incomplete existing stores are
+never repaired automatically; diagnose the failed run and start a fresh job.
+
+The `s1_tops` recipe also accepts `--param aoi_wkt='POLYGON ((...))'`.
+Subaperture and polarimetric features are computed before this spatial subset;
+only the merged radar raster passed to terrain correction is cropped, without
+decimation. The WORLDSAR worker supplies the requested official cells plus
+`ACQUISITION_AOI_BUFFER_M` (default 1600 m per side). The official pixel grid and
+coverage validation remain unchanged. Two-thread runs execute the complex and
+polarimetric terrain-correction passes sequentially with the full configured
+heap/cache, rather than halving both budgets for parallel passes.
+On POSIX hosts, a GPT timeout terminates its owned shell/wrapper/JVM process
+group, so a descendant cannot keep output pipes open indefinitely.
+
+For focused local InSAR tests, `s1_insar` accepts positive, ordered
+`--param first_burst_index=3 --param last_burst_index=7`, applied to both
+endpoints. Defaults remain 1..9999 (all available bursts). The WORLDSAR
+dispatcher forwards optional `INSAR_FIRST_BURST`/`INSAR_LAST_BURST`; leave them
+unset for complete production scenes. A smaller burst selection must still
+cover every requested official cell and its processing context.
+
 `--param NAME=VALUE` values are parsed as JSON when possible. Unquoted values
 such as `IW2` remain strings; `false`, `2`, and `["VV"]` become a boolean,
 integer, and list.

@@ -40,6 +40,8 @@ def steps(
     unwrapped_resampling_method: str = "BILINEAR_INTERPOLATION",
     timeseries_grid_resolution: float = DEFAULT_PIXEL_SPACING_M,
     official_cells=None,
+    first_burst_index: int = DEFAULT_FIRST_BURST,
+    last_burst_index: int = DEFAULT_LAST_BURST,
 ):
     """Build the recipe; disabling DEM masking requires land-coverage preflight.
 
@@ -84,11 +86,14 @@ def steps(
         raise ValueError("snaphu_min_region_size must be a positive integer")
     if unwrapped_resampling_method not in {"BILINEAR_INTERPOLATION", "BISINC_21_POINT_INTERPOLATION"}:
         raise ValueError("Unwrapped phase resampling must be bilinear or bisinc21")
+    if (type(first_burst_index) is not int or type(last_burst_index) is not int
+            or first_burst_index < 1 or last_burst_index < first_burst_index):
+        raise ValueError("Burst indices must be ordered positive integers")
     split_params = {
         "subswath": subswath,
         "selected_polarisations": selected_polarisations,
-        "first_burst_index": DEFAULT_FIRST_BURST,
-        "last_burst_index": DEFAULT_LAST_BURST,
+        "first_burst_index": first_burst_index,
+        "last_burst_index": last_burst_index,
     }
     orbit_params = {
         "orbit_type": orbit_type,

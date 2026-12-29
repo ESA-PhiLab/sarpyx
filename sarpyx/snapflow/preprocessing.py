@@ -207,6 +207,7 @@ def run_sentinel_tops_pipeline(
     keep_intermediate=True,
     timeseries_output=False,
     sentinel_pdec_window_size=5,
+    aoi_wkt=None,
     **_,
 ):
     output_dir = Path(output_dir)
@@ -223,6 +224,7 @@ def run_sentinel_tops_pipeline(
         sentinel_swath=sentinel_swath,
         sentinel_first_burst=sentinel_first_burst,
         sentinel_last_burst=sentinel_last_burst,
+        aoi_wkt=aoi_wkt,
     )
     swath = sentinel_swath or s1_tops.DEFAULT_SWATH
     swaths = (swath,) if swath else s1_tops.DEFAULT_SWATHS

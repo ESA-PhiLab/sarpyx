@@ -40,7 +40,9 @@ def polarimetric_tc_params(tc_params: dict, bands: list[str]) -> dict:
 def _split_gpt_limits(gpt_kwargs: dict) -> tuple[dict, dict] | None:
     """Return conservative parallel budgets only when the caller set all limits."""
     q = gpt_kwargs.get("gpt_parallelism")
-    if not isinstance(q, int) or q < 2:
+    # With only two threads, splitting gives the expensive complex pass one
+    # thread and half the cache/heap. Sequential passes keep its full budget.
+    if not isinstance(q, int) or q < 3:
         return None
     unit_to_mb = {"m": 1, "g": 1024}
     budget = {}

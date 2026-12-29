@@ -309,6 +309,7 @@ def step_worldsar_tiling(
 
 
 STEP_REGISTRY = {
+    "Subset": lambda ctx, **kw: step_gpt_method(ctx, "subset", "Subset", **kw),
     "ApplyOrbitFile": step_apply_orbit_file,
     "Calibration": lambda ctx, **kw: step_gpt_method(ctx, "calibration", "Calibration", **kw),
     "TopsarDerampDemod": lambda ctx, **kw: step_gpt_method(ctx, "topsar_deramp_demod", "TOPSAR-DerampDemod", **kw),

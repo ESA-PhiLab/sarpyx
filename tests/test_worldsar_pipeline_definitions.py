@@ -30,6 +30,27 @@ def test_sentinel_tops_pipeline_lists_explicit_operations():
     assert steps[8].params["source_bands"] is None
 
 
+def test_tops_aoi_crops_only_after_full_aperture_features_before_tc():
+    aoi = "POLYGON ((12 40, 13 40, 13 41, 12 41, 12 40))"
+    recipe = s1_tops.steps(aoi_wkt=aoi)
+    names = [step.name for step in recipe]
+    crop = names.index("Subset")
+    assert crop == names.index("merge_iq_into_pdec") + 1
+    assert crop + 1 == names.index("TerrainCorrection")
+    assert names.index("do_subaps") < crop
+    assert names.index("polarimetric_decomposition") < crop
+    assert recipe[crop].params == {"geo_region": aoi, "copy_metadata": True}
+    assert recipe[-1].params["intermediate_ref"] == "tc"
+
+
+@pytest.mark.parametrize("aoi", [
+    "POLYGON EMPTY", "POINT (12 40)", "POLYGON ((0 0, 1 1, 0 1, 1 0, 0 0))",
+])
+def test_tops_rejects_empty_nonpolygon_or_invalid_aoi(aoi):
+    with pytest.raises(ValueError, match="valid, non-empty"):
+        s1_tops.steps(aoi_wkt=aoi)
+
+
 def test_sentinel_recipes_apply_custom_pdec_window():
     from shapely.geometry import box
     from sarpyx.utils.timeseries_grid import OfficialCellGrid
@@ -117,6 +138,24 @@ def test_pipeline_modules_are_recipe_only():
 
 def test_no_duplicate_root_pipeline_directory():
     assert not (Path(__file__).resolve().parents[1] / "pipelines").exists()
+
+
+def test_insar_burst_limits_apply_to_both_endpoints_and_default_to_full():
+    for params, expected in (
+        ({}, (1, 9999)),
+        ({"first_burst_index": 3, "last_burst_index": 7}, (3, 7)),
+    ):
+        splits = [step for step in s1_insar.steps(**params) if step.name == "TopsarSplit"]
+        assert len(splits) == 2
+        assert {step.params["source_ref"] for step in splits} == {"master", "slave"}
+        for step in splits:
+            assert (step.params["first_burst_index"], step.params["last_burst_index"]) == expected
+
+
+@pytest.mark.parametrize("first,last", [(0, 7), (-1, 7), (7, 3), (1.5, 7), (True, 7)])
+def test_insar_rejects_invalid_burst_limits(first, last):
+    with pytest.raises(ValueError, match="Burst indices"):
+        s1_insar.steps(first_burst_index=first, last_burst_index=last)
 
 
 def test_insar_pipeline_declares_snapflow_v2_steps():

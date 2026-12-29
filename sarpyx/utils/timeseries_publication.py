@@ -1,6 +1,7 @@
 """Publish freshly validated WorldSAR tiles into a durable timeseries dataset.
 
-Only removes this run's native tiles after indexed, checksummed publication.
+Only removes this run's native tiles after indexed publication. Finalize the
+checksum inventory once all publishers have succeeded, then verify it strictly.
 Existing scientific assets are never overwritten.
 
 Use ``publish(PublicationOptions(...))`` or ``sarpyx publish-timeseries``.
@@ -75,6 +76,67 @@ def publish(args: PublicationOptions):
     # No shared Parquet append from concurrent PBS workers.
     with dataset_lock(args.dataset):
         return _publish_batch(args)
+
+
+def _validated_native_fields(native, grid, kind):
+    """Validate/read one native tile before writes, with memory bounded per tile."""
+    attrs = dict(native.attrs)
+    bands = native["bands"]
+    names = list(bands.array_keys())
+    if not names:
+        raise ValueError(f"Native tile has no raster bands: {attrs.get('tile')}")
+    for name in names:
+        array = bands[name]
+        if len(array.shape) != 2 or any(int(size) <= 0 for size in array.shape):
+            raise ValueError(f"Native band {name} has invalid raster shape {array.shape}")
+        chunks = tuple(int(size) for size in array.chunks)
+        if len(chunks) != 2 or any(size <= 0 for size in chunks):
+            raise ValueError(f"Native band {name} has invalid chunk geometry {chunks}")
+        initialized = getattr(array, "nchunks_initialized", None)
+        total = getattr(array, "nchunks", None)
+        if initialized is None or total is None or int(initialized) != int(total):
+            raise ValueError(
+                f"Native band {name} has incomplete stored chunks ({initialized}/{total})"
+            )
+    shape = tuple(bands[names[0]].shape)
+    grid.validate_raster(
+        cell_id=str(attrs.get("tile", "")), crs=attrs.get("epsg"),
+        shape=shape, transform=attrs.get("transform"),
+    )
+    fields, elevation, _ = normalized_fields(native, kind)
+    pols = [str(value) for value in fields["pol"][0].tolist()]
+    if not set(pols) <= {"HH", "HV", "VH", "VV"}:
+        raise ValueError(f"Unsupported polarization labels: {pols}")
+    if kind == "pair":
+        required = {
+            "interferogram", "coherence", "finite_support",
+            "unwrapped_phase_topo", "unwrapped_phase_defo",
+        }
+        missing = required - set(fields)
+        if missing:
+            raise ValueError(f"Pair publication is missing required fields: {sorted(missing)}")
+        signal = fields["interferogram"][0][0]
+        coherence = fields["coherence"][0][0]
+        support = fields["finite_support"][0][0]
+        if signal.shape != coherence.shape or support.shape != signal.shape:
+            raise ValueError("Pair signal, coherence and support shapes differ")
+        signal_support = (
+            support & (coherence > 0) & (coherence <= 1) & (np.abs(signal) > 0)
+        )
+        for pol_index in range(signal.shape[0]):
+            valid = signal_support[pol_index]
+            if not valid.any():
+                raise ValueError(
+                    f"Pair polarization {pol_index} has no valid IFG/coherence support"
+                )
+            for name in ("unwrapped_phase_topo", "unwrapped_phase_defo"):
+                phase = fields[name][0][0, pol_index]
+                if phase.shape != valid.shape or not np.isfinite(phase[valid]).any():
+                    raise ValueError(
+                        f"Pair output {name} has no valid samples on IFG support "
+                        f"for polarization {pol_index}"
+                    )
+    return fields, elevation, shape
 
 
 def _publish_batch(args):
@@ -195,13 +257,9 @@ def _publish_batch(args):
                            "secondary_step", "product_name", "time"}
         }
         grid = expected_grids[cell]
-        bands = native["bands"]
-        band_names = list(bands.array_keys())
-        native_shape = tuple(bands[band_names[0]].shape)
-        grid.validate_raster(
-            cell_id=cell, crs=native.attrs.get("epsg"), shape=native_shape,
-            transform=native.attrs.get("transform"),
-        )
+        # Reject malformed native data before creating any shared stores.
+        # A failed first publisher must not poison later workers.
+        _validated_native_fields(native, grid, args.kind)
         metadata, original_documents = [], []
         for index, (product, identity) in enumerate(zip(args.product, ids)):
             documents = source_docs[identity]
@@ -513,68 +571,9 @@ def _publish_tile(source, dataset, *, plan, kind, product_ids, grid,
     native = zarr.open_group(str(source), mode="r")
     attrs = dict(native.attrs)
     cell = str(attrs.get("tile", ""))
-    band_group = native["bands"]
-    band_names = list(band_group.array_keys())
-    if not band_names:
-        raise ValueError(f"Native tile has no raster bands: {source}")
-    for band_name in band_names:
-        array = band_group[band_name]
-        if len(array.shape) != 2 or any(int(size) <= 0 for size in array.shape):
-            raise ValueError(
-                f"Native band {band_name} has invalid raster shape {array.shape}"
-            )
-        chunks = tuple(int(size) for size in array.chunks)
-        if len(chunks) != 2 or any(size <= 0 for size in chunks):
-            raise ValueError(
-                f"Native band {band_name} has invalid chunk geometry {chunks}"
-            )
-        initialized = getattr(array, "nchunks_initialized", None)
-        total = getattr(array, "nchunks", None)
-        if initialized is None or total is None or int(initialized) != int(total):
-            raise ValueError(
-                f"Native band {band_name} has incomplete stored chunks "
-                f"({initialized}/{total})"
-            )
-    shape = tuple(band_group[band_names[0]].shape)
-    grid.validate_raster(cell_id=cell, crs=attrs.get("epsg"), shape=shape,
-                  transform=attrs.get("transform"))
-    fields, elevation, _ = normalized_fields(native, kind)
-    if kind == "pair":
-        required_pair_fields = {
-            "interferogram", "coherence", "finite_support",
-            "unwrapped_phase_topo", "unwrapped_phase_defo",
-        }
-        missing_fields = required_pair_fields - set(fields)
-        if missing_fields:
-            raise ValueError(
-                f"Pair publication is missing required fields: {sorted(missing_fields)}"
-            )
-        signal = fields["interferogram"][0][0]
-        coherence = fields["coherence"][0][0]
-        support = fields["finite_support"][0][0]
-        if signal.shape != coherence.shape or support.shape != signal.shape:
-            raise ValueError("Pair signal, coherence and support shapes differ")
-        signal_support = (
-            support & (coherence > 0) & (coherence <= 1)
-            & (np.abs(signal) > 0)
-        )
-        for pol_index in range(signal.shape[0]):
-            valid = signal_support[pol_index]
-            if not valid.any():
-                raise ValueError(
-                    f"Pair polarization {pol_index} has no valid IFG/coherence support"
-                )
-            for name in ("unwrapped_phase_topo", "unwrapped_phase_defo"):
-                phase = fields[name][0][0, pol_index]
-                if phase.shape != valid.shape or not np.isfinite(phase[valid]).any():
-                    raise ValueError(
-                        f"Pair output {name} has no valid samples on IFG support "
-                        f"for polarization {pol_index}"
-                    )
+    fields, elevation, _ = _validated_native_fields(native, grid, kind)
     pols = [str(value) for value in fields["pol"][0].tolist()]
     fixed_pol = {name: index for index, name in enumerate(("HH", "HV", "VH", "VV"))}
-    if not set(pols) <= set(fixed_pol):
-        raise ValueError(f"Unsupported polarization labels: {pols}")
     processing = dict(processing)
     processing["grid"] = grid.to_plan_record()
     if kind == "pair":

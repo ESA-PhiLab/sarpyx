@@ -209,6 +209,16 @@ def normalized_fields(group, kind):
                 fields[f"features/polarimetry/{compact}"] = (data[None], ("time", "y", "x"), attrs)
             elif compact in geometry:
                 fields[f"geometry/{geometry[compact]}"] = (data[None], ("time", "y", "x"), attrs)
+            elif name == "worldsar_radar_support":
+                # Coverage classes are independent of finite I/Q. Float32 keeps
+                # the exact codes and permits NaN fill in unproduced slots.
+                if not np.isin(data, (0, 1, 2)).all():
+                    raise ValueError("Invalid worldsar_radar_support coverage classes")
+                fields["geometry/radar_support"] = (
+                    data.astype(np.float32)[None], ("time", "y", "x"),
+                    {**attrs, "flag_values": [0, 1, 2],
+                     "flag_meanings": "coverage_gap measured_support sparse_missing_samples"},
+                )
             elif name.lower().startswith(("intensity_", "amplitude_", "phase_", "sigma0_")):
                 # These views are redundant with full-aperture complex I/Q here.
                 if _pol(name) not in pols:

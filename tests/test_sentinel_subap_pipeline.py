@@ -6,6 +6,7 @@ import sys
 import types
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -23,6 +24,30 @@ from sarpyx.snapflow.tiling import _resolve_tiling_wkt
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 merge_iq_into_pdec = _merge_iq_into_pdec
+
+
+def test_tops_orchestration_forwards_aoi_into_executed_recipe(tmp_path, monkeypatch):
+    from sarpyx.snapflow import preprocessing
+
+    product = tmp_path / "input.SAFE"
+    product.mkdir()
+    split = tmp_path / "split.dim"
+    split.touch()
+    observed = []
+    monkeypatch.setattr(preprocessing, "_tiling_metadata", lambda *args: {})
+    monkeypatch.setattr(preprocessing, "run_step", lambda ctx, step: split)
+    monkeypatch.setattr(preprocessing, "run_steps",
+                        lambda ctx, steps: observed.extend(steps))
+    aoi = "POLYGON ((12 40, 13 40, 13 41, 12 41, 12 40))"
+    preprocessing.run_sentinel_tops_pipeline(
+        product, tmp_path / "out", sentinel_swath="IW2", aoi_wkt=aoi,
+        create_operator=lambda p, out, fmt, **kw: SimpleNamespace(prod_path=p),
+    )
+    names = [step.name for step in observed]
+    crop = names.index("Subset")
+    assert names[crop - 1] == "merge_iq_into_pdec"
+    assert names[crop + 1] == "TerrainCorrection"
+    assert observed[crop].params == {"geo_region": aoi, "copy_metadata": True}
 
 
 @pytest.mark.parametrize("satellite", ["S1A", "S1B", "S1C", "S1D"])

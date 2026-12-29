@@ -100,6 +100,7 @@ def native(path, pair=False, offset=0):
         "elevation": np.full((3, 4), 100, dtype=np.float32),
         "localIncidenceAngle": np.full((3, 4), 30, dtype=np.float32),
         "Intensity_VV": np.full((3, 4), 5, dtype=np.float32),
+        "worldsar_radar_support": np.ones((3, 4), dtype=np.uint8),
     }
     if pair:
         values = {
@@ -433,6 +434,12 @@ class TimeseriesTests(unittest.TestCase):
         self.assertEqual(len(found), 1)
         loaded = load_observation(self.root / "v4-dataset", found[0])
         self.assertEqual(loaded["data"]["gslc"][0, 0, 3, 0, 0], 1 + 2j)
+        np.testing.assert_array_equal(
+            loaded["data"]["geometry/radar_support"][0, 0], np.ones((3, 4)),
+        )
+        self.assertTrue(loaded["data"]["availability/geometry/radar_support"][0, 0])
+        self.assertFalse(loaded["data"]["availability/geometry/radar_support"][0, 1])
+        self.assertTrue(np.isnan(loaded["data"]["geometry/radar_support"][0, 1]).all())
         self.assertFalse(bool(loaded["data"]["observation_present"][0, 1]))
         dataset = self.root / "v4-dataset"
         self.assertFalse((dataset / "checksums.sha256").exists())
@@ -520,7 +527,7 @@ class TimeseriesTests(unittest.TestCase):
         self.assertEqual(index_merge.call_count, 2)
         self.assertEqual(metadata_merge.call_count, 3)
         self.assertEqual(consolidate.call_count, 3)
-        self.assertEqual(normalize.call_count, 4)
+        self.assertEqual(normalize.call_count, 8)
         self.assertEqual(processed_load.call_count, 1)
         self.assertFalse((self.root / "cli-v4-dataset" / "checksums.sha256").exists())
         self.assertTrue((self.root / "cli-v4-dataset" / "S1" /

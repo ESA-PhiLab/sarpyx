@@ -7,6 +7,29 @@ from pyproj import CRS
 from sarpyx.snapflow import runtime, terrain, tile_crs
 
 
+def test_two_thread_budget_does_not_split_complex_tc_heap_and_cache():
+    assert terrain._split_gpt_limits({
+        "gpt_parallelism": 2, "gpt_memory": "10G", "gpt_cache_size": "2G",
+    }) is None
+
+
+def test_subset_step_forwards_geometry_without_decimation(tmp_path):
+    calls = []
+    product = tmp_path / "source.dim"
+    cropped = tmp_path / "source_SUB.dim"
+    op = SimpleNamespace(
+        prod_path=product, subset=lambda **kw: calls.append(kw) or cropped,
+    )
+    ctx = runtime.PipelineContext(product, product, tmp_path, op, {}, {}, {})
+    aoi = "POLYGON ((12 40, 13 40, 13 41, 12 41, 12 40))"
+    runtime.run_steps(ctx, [
+        runtime.PipelineStep("Subset", {"geo_region": aoi, "copy_metadata": True}, "crop"),
+    ])
+    assert calls == [{"geo_region": aoi, "copy_metadata": True}]
+    assert ctx.saved["crop"] == cropped
+    assert ctx.current_product == cropped
+
+
 def _dim(folder, name, bands, offset=400_000):
     folder.mkdir(parents=True)
     target = folder / f"{name}.dim"
