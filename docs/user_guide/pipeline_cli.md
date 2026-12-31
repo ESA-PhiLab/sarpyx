@@ -69,6 +69,8 @@ configurable through `snaphu_tile_size`, `snaphu_tile_overlap` and
 `snaphu-*` for diagnosis only; successful exports are cleaned after merging.
 Jobs never resume them. The WORLDSAR worker requires a fresh run directory,
 while existing downloaded products can be reused.
+Generated timeseries PBS jobs disable automatic reruns (`#PBS -r n`) for this
+reason. Retry an interrupted job explicitly with a fresh `RUN_ID`.
 
 Timeseries publication preserves the native acquisition coverage-class band as
 `geometry/radar_support`: `0` = contiguous coverage gap, `1` = measured radar

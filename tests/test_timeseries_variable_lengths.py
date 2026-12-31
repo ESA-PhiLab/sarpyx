@@ -421,6 +421,7 @@ def test_dispatcher_generates_jobs_for_actual_sequences(
     assert result.returncode == 0, result.stdout + result.stderr
     jobs = [Path(p) for p in submitted.read_text().splitlines()]
     assert len(jobs) == count + expected_pairs
+    assert all("#PBS -r n" in p.read_text().splitlines() for p in jobs)
     acquisitions = [p for p in jobs if "acquisitions" in p.parts]
     assert len(acquisitions) == count
     assert all("export ACQUISITION_SWATH=IW2" in p.read_text() for p in acquisitions)
