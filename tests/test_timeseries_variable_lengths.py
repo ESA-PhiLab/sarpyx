@@ -346,8 +346,13 @@ def test_outer_publisher_accepts_small_sequences_and_cleans_only_after_success(t
 
 
 @pytest.mark.parametrize("count,expected_pairs", [(1, 0), (2, 1), (4, 5)])
-def test_dispatcher_generates_jobs_for_actual_sequences(tmp_path, count, expected_pairs):
-    """Run the actual dispatcher; intercept DEM preflight and qsub, not its logic."""
+@pytest.mark.parametrize("orbit_status,orbit_download,dry_run", [
+    (0, "no", "no"), (0, "yes", "no"), (1, "no", "no"), (0, "yes", "yes"),
+])
+def test_dispatcher_generates_jobs_for_actual_sequences(
+    tmp_path, count, expected_pairs, orbit_status, orbit_download, dry_run,
+):
+    """Run the dispatcher, intercepting external preparation and qsub only."""
     project = Path(__file__).resolve().parents[2]
     plan = sequence(count)
     database, pairs = tmp_path / "source.parquet", tmp_path / "pairs.parquet"
@@ -372,6 +377,9 @@ def test_dispatcher_generates_jobs_for_actual_sequences(tmp_path, count, expecte
     python = env_prefix / "bin/python"
     python.write_text("#!/usr/bin/env bash\n"
                       'if [[ "$1" == */prepare_worldsar_dem.py ]]; then exit 0; fi\n'
+                      'if [[ "$1" == -m && "$2" == sarpyx.utils.sentinel1_orbits ]]; then\n'
+                      '  printf "%s\\n" "$@" > "$ORBIT_ARGUMENTS"\n'
+                      '  exit "$ORBIT_STATUS"\nfi\n'
                       f"exec {shlex.quote(sys.executable)} \"$@\"\n")
     python.chmod(0o700)
     qsub = tmp_path / "qsub"
@@ -385,16 +393,31 @@ def test_dispatcher_generates_jobs_for_actual_sequences(tmp_path, count, expecte
            "LOG_DIR": str(task / "logs"), "WORLDSAR_DATASET_ROOT": str(task / "02-GSLC"),
            "SEQUENCE_PLAN": str(task / "sequence-plan.json"),
            "ENV_PREFIX": str(env_prefix), "DO_DOWN": "no", "DO_RUN": "yes",
-           "DO_ACQUISITIONS": "yes", "DRY_RUN": "no", "OVERWRITE": "no",
+           "DO_ACQUISITIONS": "yes", "DRY_RUN": dry_run, "OVERWRITE": "no",
            "WORLDSAR_MODE": "hpc", "PAIRING": "both", "INSAR_SUBSWATH": "IW2",
                "ACQUISITION_SWATH": "IW2",
                 "GRID_REGISTRY_PATH": str(grid_registry),
            "DATABASE_PARQUET": str(database), "PAIRS_PARQUET": str(pairs),
            "SNAP_COPERNICUS_DEM_CATALOGUE": str(catalogue),
            "QSUB": str(qsub), "SUBMISSIONS": str(submitted), "RUN_ID": "offline",
-           "TIMESERIES_MODALITY_ID": ""}
+           "TIMESERIES_MODALITY_ID": "", "ORBIT_STATUS": str(orbit_status),
+           "ORBIT_ARGUMENTS": str(tmp_path / "orbit-arguments"),
+           "ORBIT_DOWNLOAD_MISSING": orbit_download}
     result = subprocess.run(["bash", str(project / "scripts/worldsar_process_timeseries.sh")],
                             env=env, cwd=project, capture_output=True, text=True)
+    if dry_run == "yes":
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert not (tmp_path / "orbit-arguments").exists()
+        assert not submitted.exists()
+        assert not (task / "02-GSLC").exists()
+        return
+    orbit_args = (tmp_path / "orbit-arguments").read_text().splitlines()
+    assert ("--download" in orbit_args) == (orbit_download == "yes")
+    assert set(orbit_args[-count:]) == set(inputs)
+    if orbit_status:
+        assert result.returncode != 0
+        assert not submitted.exists()
+        return
     assert result.returncode == 0, result.stdout + result.stderr
     jobs = [Path(p) for p in submitted.read_text().splitlines()]
     assert len(jobs) == count + expected_pairs
