@@ -121,6 +121,24 @@ def test_acquisition_without_plan_keeps_generic_all_swath_behavior(monkeypatch, 
     assert executed == ["IW1", "IW2", "IW3"]
 
 
+def test_frozen_swath_bindings_do_not_process_or_cut_unassigned_cells(monkeypatch, tmp_path):
+    executed = _install_fake_tops_runtime(monkeypatch, tmp_path, ("IW1", "IW2", "IW3"))
+    monkeypatch.setattr(
+        preprocessing, "_timeseries_swaths_intersecting_grid",
+        lambda *args: pytest.fail("A frozen swath binding must not be rediscovered"),
+    )
+    cells = {"cell-a": object(), "cell-b": object()}
+    seen = []
+    monkeypatch.setattr(preprocessing, "run_steps",
+                        lambda ctx, steps: seen.append(set(ctx.metadata["official_cells"])))
+    preprocessing.run_sentinel_tops_pipeline(
+        tmp_path / "input.SAFE", tmp_path / "out",
+        cuts_outdir=tmp_path / "tiles", timeseries_output=True,
+        official_cells=cells, official_cells_by_swath={"IW2": {"cell-b": cells["cell-b"]}},
+    )
+    assert executed == ["IW2"] and seen == [{"cell-b"}]
+
+
 def test_pair_swath_coverage_requires_both_endpoints_and_requested_cell(monkeypatch):
     import json
     from pathlib import Path
@@ -154,5 +172,6 @@ def test_acquisition_swath_is_forwarded_to_local_and_pbs_worker_paths():
     assert 'ACQUISITION_SWATH="${ACQUISITION_SWATH:-$INSAR_SUBSWATH}"' in dispatch
     assert "ACQUISITION_PRODUCT ACQUISITION_SWATH" in dispatch
     assert 'pipeline_args+=(--param "sentinel_swath=$ACQUISITION_SWATH")' in worker
-    assert "_timeseries_pair_swaths_intersecting_grid(" in worker
+    assert 'item["swath"] for item in payload["plans"]' in worker
+    assert "_timeseries_pair_swaths_intersecting_grid(" not in worker
     assert "No Sentinel-1 swath covers a common requested grid cell" in worker

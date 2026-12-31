@@ -82,6 +82,19 @@ chunks, bands and required pair unwrap fields before creating shared stores.
 Unknown science bands still fail explicitly. Incomplete existing stores are
 never repaired automatically; diagnose the failed run and start a fresh job.
 
+`plan-timeseries --coverage-product /data/product.SAFE` (repeat per input)
+retains only cells fully covered by one common TOPS subswath for every date.
+It uses each polarization's burst-validity samples and azimuth-time geolocation,
+not the nominal swath hull. Rejected whole cell sequences are listed in
+`excluded_cells`; no dates are removed from retained sequences. If none remain,
+the result is an exclusion report, not a runnable sequence plan.
+
+Compatible AOI memberships can share a physical sequence and its raster slots.
+The index's `series_id`/`modality_id` identify the source AOI membership;
+`physical_series_id`/`physical_modality_id` identify stored coordinates.
+Both memberships are queryable without duplicating imagery. Conflicting
+geometry, time/order, processing metadata and writes remain errors.
+
 The `s1_tops` recipe also accepts `--param aoi_wkt='POLYGON ((...))'`.
 Subaperture and polarimetric features are computed before this spatial subset;
 only the merged radar raster passed to terrain correction is cropped, without

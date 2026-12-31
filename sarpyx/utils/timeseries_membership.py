@@ -307,30 +307,87 @@ def plan_products_from_source(database, pairs, products, *, grid, swaths=None, p
     if missing:
         raise ValueError(f"Task products have no source memberships: {sorted(missing)}")
     plans = []
-    ownership = {}
     for modality_id in modality_ids:
         for plan in plan_source_sequences(
             database, pairs, modality_id=modality_id, grid=grid,
             swaths=swaths, pairing=pairing, cell_ids=grid.keys(),
             product_names=identifiers,
         ):
-            planned = [row["product_name"] for row in plan["products"]]
-            for product in planned:
-                owner = (product, plan["cell_id"], plan["swath"])
-                group = (plan["series_id"], plan["modality_id"])
-                previous = ownership.setdefault(owner, group)
-                if previous != group:
-                    raise ValueError(f"Overlapping source sequence ownership: {owner}")
             plans.append(plan)
     if not plans:
         raise ValueError("No sequence plans resolved from source memberships")
-    return plans
+    return coalesce_source_sequences(plans)
+
+
+def coalesce_source_sequences(plans):
+    """Share compatible physical sequences; retain each AOI as an index membership."""
+    sequences, owners = {}, {}
+    for plan in plans:
+        names = tuple(row["product_name"] for row in plan["products"])
+        key = (plan["cell_id"], plan["swath"], names)
+        for name in names:
+            owner = (name, plan["cell_id"], plan["swath"])
+            if owners.setdefault(owner, key) != key:
+                raise ValueError(f"Overlapping observations have incompatible frozen sequences: {owner}")
+        membership = {name: plan[name] for name in ("series_id", "modality_id")}
+        if key not in sequences:
+            sequences[key] = {**plan, "memberships": [membership]}
+            continue
+        previous = sequences[key]
+        for field in ("products", "edges"):
+            def science_rows(rows):
+                return [{name: value for name, value in row.items()
+                         if name not in {"series_id", "modality_id"}} for row in rows]
+            if science_rows(previous[field]) != science_rows(plan[field]):
+                raise ValueError(f"Incompatible shared source {field} for {key[:2]}")
+        if membership not in previous["memberships"]:
+            previous["memberships"].append(membership)
+    for sequence in sequences.values():
+        if len(sequence["memberships"]) == 1:
+            sequence.pop("memberships")
+    return list(sequences.values())
+
+
+def full_swath_sequences(plans, products, grids):
+    """Keep whole sequences covered by one common swath at every acquisition."""
+    from sarpyx.snapflow.tile_selection import fully_covered_swath_cells
+
+    paths = {product_id(path): Path(path) for path in products}
+    for path in paths.values():
+        if not path.exists():
+            raise FileNotFoundError(f"Coverage metadata product not found: {path}")
+    coverage = {}
+    eligible = []
+    for plan in plans:
+        if plan["swath"] not in {"IW1", "IW2", "IW3"}:
+            raise ValueError("Full single-swath selection requires Sentinel-1 IW products")
+        for product in plan["products"]:
+            name, swath = product["product_name"], plan["swath"]
+            if name not in paths:
+                raise ValueError(f"Coverage metadata is missing for {name}")
+            if (name, swath) not in coverage:
+                coverage[name, swath] = fully_covered_swath_cells(paths[name], swath, grids)
+            if plan["cell_id"] not in coverage[name, swath]:
+                break
+        else:
+            eligible.append(plan)
+    # A full cell is represented in one swath only, consistently over time.
+    # IW order breaks a tie deterministically; swaths are never mosaicked.
+    selected = {}
+    for plan in sorted(eligible, key=lambda value: value["swath"]):
+        names = tuple(row["product_name"] for row in plan["products"])
+        selected.setdefault((plan["cell_id"], names), plan)
+    retained = list(selected.values())
+    excluded = sorted({plan["cell_id"] for plan in plans} -
+                      {plan["cell_id"] for plan in retained})
+    return retained, excluded
 
 
 SERIES_SCHEMA = pa.schema([
     *[(name, pa.string()) for name in (
         "cell_id", "swath", "kind", "observation_id", "uri",
         "series_id", "modality_id", "modality", "acquisition_mode",
+        "physical_series_id", "physical_modality_id",
         "source_datetime", "pair_name", "master_datetime", "slave_datetime",
         "source_relative_path", "membership_source",
         "metadata_uri", "terrain_uri",

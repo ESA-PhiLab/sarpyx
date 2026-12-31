@@ -187,8 +187,12 @@ def allocate_sequence(
     track_values = list(tracks) if tracks is not None else [""] * count
     if len(track_values) != count:
         raise ValueError("Expected actual track coordinates for every planned product")
-    if key in aq_keys:
-        index = aq_keys.index(key)
+    index = aq_keys.index(key) if key in aq_keys else next((
+        row for row, existing in enumerate(aq_keys)
+        if existing[2:] == key[2:]
+        and acquisitions["product_name"][row, :int(acquisitions["step_count"][row])].tolist() == products
+    ), None)
+    if index is not None:
         if (int(acquisitions["step_count"][index]) != count
                 or acquisitions["product_name"][index, :count].tolist() != products
                 or acquisitions["time"][index, :count].tolist() != times

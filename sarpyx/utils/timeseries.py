@@ -317,9 +317,9 @@ def load_observation(dataset, asset_record):
         raise ValueError("Index cell identity disagrees with shared coordinates")
     if str(group["swath"][sequence]) != str(record.get("swath")):
         raise ValueError("Index swath identity disagrees with shared coordinates")
-    if str(group["series_id"][sequence]) != str(record.get("series_id")):
+    if str(group["series_id"][sequence]) != str(record.get("physical_series_id") or record.get("series_id")):
         raise ValueError("Index series identity disagrees with shared coordinates")
-    if str(group["modality_id"][sequence]) != str(record.get("modality_id")):
+    if str(group["modality_id"][sequence]) != str(record.get("physical_modality_id") or record.get("modality_id")):
         raise ValueError("Index modality identity disagrees with shared coordinates")
     presence_name = "observation_present" if kind == "acquisition" else "pair_present"
     if not bool(group[presence_name][sequence, slot]):
@@ -416,7 +416,8 @@ def find_assets(dataset, cell_id=None, *, kind=None, swath=None, series_id=None,
     # Two observation batches can reference the same immutable asset.
     unique = {}
     for row in table.to_pylist():
-        address = (row["uri"], row.get("sequence_index"), row.get("step_index"),
+        address = (row["series_id"], row["modality_id"], row["uri"],
+                   row.get("sequence_index"), row.get("step_index"),
                    row.get("edge_index"), row.get("terrain_sample_index"))
         unique[address] = row
     return sorted(unique.values(), key=lambda row: (

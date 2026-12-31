@@ -702,6 +702,8 @@ def _publish_tile(source, dataset, *, plan, kind, product_ids, grid,
         "cell_id": cell, "swath": plan["swath"], "kind": kind,
         "observation_id": observation_id,
         "sequence_index": sequence_index,
+        "physical_series_id": str(target["series_id"][sequence_index]),
+        "physical_modality_id": str(target["modality_id"][sequence_index]),
         "step_index": step, "edge_index": edge,
         "terrain_sample_index": terrain_index,
         "uri": "S1/acquisitions.zarr" if kind == "acquisition" else "S1/pairs.zarr",
@@ -728,6 +730,9 @@ def _publish_tile(source, dataset, *, plan, kind, product_ids, grid,
         "value": json.dumps(processing, sort_keys=True, default=str,
                             separators=(",", ":")),
     })
-    batch["index"].append(record)
+    for source_membership in plan.get("memberships", [
+        {name: membership[name] for name in ("series_id", "modality_id")}
+    ]):
+        batch["index"].append({**record, **source_membership})
     batch[f"{kind}_metadata"].extend(table_rows)
     return record

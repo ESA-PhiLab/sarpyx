@@ -346,11 +346,12 @@ def test_outer_publisher_accepts_small_sequences_and_cleans_only_after_success(t
 
 
 @pytest.mark.parametrize("count,expected_pairs", [(1, 0), (2, 1), (4, 5)])
-@pytest.mark.parametrize("orbit_status,orbit_download,dry_run", [
-    (0, "no", "no"), (0, "yes", "no"), (1, "no", "no"), (0, "yes", "yes"),
+@pytest.mark.parametrize("orbit_status,orbit_download,dry_run,coverage", [
+    (0, "no", "no", "full"), (0, "yes", "no", "full"),
+    (1, "no", "no", "full"), (0, "yes", "yes", "full"), (0, "no", "no", "none"),
 ])
 def test_dispatcher_generates_jobs_for_actual_sequences(
-    tmp_path, count, expected_pairs, orbit_status, orbit_download, dry_run,
+    tmp_path, count, expected_pairs, orbit_status, orbit_download, dry_run, coverage,
 ):
     """Run the dispatcher, intercepting external preparation and qsub only."""
     project = Path(__file__).resolve().parents[2]
@@ -365,11 +366,39 @@ def test_dispatcher_generates_jobs_for_actual_sequences(
     for p in reversed(plan["products"]):
         source = tmp_path / (p["product_name"] + ".SAFE")
         source.mkdir()
+        annotation = source / "annotation"
+        annotation.mkdir()
+        points = "".join(
+            f"<geolocationGridPoint><longitude>{lon}</longitude>"
+            f"<latitude>{lat}</latitude><line>{line}</line><pixel>{pixel}</pixel>"
+            f"<azimuthTime>2020-01-01T00:00:0{line}</azimuthTime>"
+            "</geolocationGridPoint>"
+            for line, pixel, lon, lat in ((0, 0, 14, 40), (0, 9, 16, 40),
+                                         (9, 9, 16, 43), (9, 0, 14, 43))
+        )
+        (annotation / "fixture-iw2-vv.xml").write_text(
+            f"<product>{points}<linesPerBurst>10</linesPerBurst>"
+            "<azimuthTimeInterval>1</azimuthTimeInterval><burst>"
+            "<azimuthTime>2020-01-01T00:00:00</azimuthTime>"
+            f"<firstValidSample>{('0 ' if coverage == 'full' else '7 ') * 10}</firstValidSample>"
+            f"<lastValidSample>{'9 ' * 10}</lastValidSample></burst></product>"
+        )
         inputs.append(str(source))
     listing = tmp_path / "products.txt"
     listing.write_text("\n".join(inputs) + "\n")
     grid_registry = tmp_path / "grid.sqlite"
     write_fixture_registry(grid_registry, official_grid_fixture())
+    import sqlite3
+    from pyproj import Transformer
+    from shapely import wkb
+    from shapely.ops import transform
+    grid = fixture_grid()
+    geographic = transform(
+        Transformer.from_crs(grid.epsg, 4326, always_xy=True).transform,
+        grid.projected_footprint,
+    )
+    with sqlite3.connect(grid_registry) as connection:
+        connection.execute("UPDATE cells SET geographic_wkb=?", (wkb.dumps(geographic),))
     catalogue = tmp_path / "tileList.txt"
     catalogue.touch()
     env_prefix = tmp_path / "env"
@@ -405,6 +434,14 @@ def test_dispatcher_generates_jobs_for_actual_sequences(
            "ORBIT_DOWNLOAD_MISSING": orbit_download}
     result = subprocess.run(["bash", str(project / "scripts/worldsar_process_timeseries.sh")],
                             env=env, cwd=project, capture_output=True, text=True)
+    if coverage == "none":
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "Skipping unsupported cell 123U_456R" in result.stdout
+        assert not submitted.exists()
+        assert not (tmp_path / "orbit-arguments").exists()
+        report = json.loads((task / "sequence-plan.json").read_text())
+        assert report["plans"] == [] and report["excluded_cells"] == ["123U_456R"]
+        return
     if dry_run == "yes":
         assert result.returncode == 0, result.stdout + result.stderr
         assert not (tmp_path / "orbit-arguments").exists()

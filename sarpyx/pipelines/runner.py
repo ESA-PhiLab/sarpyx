@@ -123,6 +123,26 @@ def run_pipeline_target(
                 raise ValueError(
                     f"Frozen plan has no official grids for acquisition {selected_id!r}"
                 )
+            if spec.product_mode == "S1TOPS":
+                params["official_cells_by_swath"] = {
+                    swath: {plan["cell_id"]: official_cells[plan["cell_id"]]
+                            for plan in tasks if plan["swath"] == swath}
+                    for swath in {plan["swath"] for plan in tasks}
+                }
+        elif spec.input_kind == "double":
+            from sarpyx.utils.timeseries_metadata import product_id
+
+            reference, secondary = product_id(master), product_id(slave)
+            selected_cells = {
+                plan["cell_id"] for plan in plan_payload["plans"]
+                if (params.get("subswath") is None or plan["swath"] == params["subswath"])
+                and any(edge["master_product_name"] == reference
+                        and edge["slave_product_name"] == secondary for edge in plan["edges"])
+            }
+            official_cells = {cell: grid for cell, grid in official_cells.items()
+                              if cell in selected_cells}
+            if not official_cells:
+                raise ValueError("Frozen plan has no cells for the selected pair/subswath")
         params["timeseries_grid_resolution"] = 10.0
         params["official_cells"] = official_cells
     elif (spec.product_mode or "").startswith("S1") and (

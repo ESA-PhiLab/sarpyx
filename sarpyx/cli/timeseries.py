@@ -66,6 +66,8 @@ def add_planning_arguments(parser):
     parser.add_argument("--pairing", choices=("both", "reference", "adjacent"), default="both")
     parser.add_argument("--swath", action="append",
                         help="Plan selected swath(s); repeat as needed.")
+    parser.add_argument("--coverage-product", action="append", type=Path,
+                        help="Local SAFE input for full single-swath coverage selection; repeat for every product.")
     parser.add_argument("--output", required=True, type=Path)
 
 
@@ -75,7 +77,7 @@ def run_planning(args):
         OfficialGridRegistry,
     )
     from sarpyx.utils.timeseries_membership import (
-        plan_products_from_source, plan_source_sequences,
+        full_swath_sequences, plan_products_from_source, plan_source_sequences,
     )
 
     registry = OfficialGridRegistry(args.grid_registry)
@@ -118,6 +120,13 @@ def run_planning(args):
             )
     finally:
         registry.close()
+    excluded = []
+    if getattr(args, "coverage_product", None):
+        plans, excluded = full_swath_sequences(plans, args.coverage_product, grid)
+        grid = {cell: value for cell, value in grid.items()
+                if any(plan["cell_id"] == cell for plan in plans)}
+        for cell in excluded:
+            print(f"Skipping unsupported cell {cell}: no single swath fully covers every acquisition")
     payload = {
         "schema_version": 3,
         "grid_source": {
@@ -127,6 +136,7 @@ def run_planning(args):
         },
         "grids": {cell: value.to_plan_record() for cell, value in grid.items()},
         "plans": plans,
+        "excluded_cells": excluded,
     }
 
     def serialize(value):

@@ -300,6 +300,7 @@ def test_acquisition_plan_selects_all_tasks_and_rejects_unknown_or_conflicting_s
 
     def fake_run_single(*args):
         captured["official_cells"] = args[-1]
+        captured["bindings"] = args[3]["official_cells_by_swath"]
         return tmp_path / "result.dim"
 
     monkeypatch.setattr(
@@ -312,6 +313,9 @@ def test_acquisition_plan_selects_all_tasks_and_rejects_unknown_or_conflicting_s
         params={"timeseries_output": True},
     )
     assert set(captured["official_cells"]) == {"cell-a", "cell-b"}
+    assert {key: set(value) for key, value in captured["bindings"].items()} == {
+        "IW1": {"cell-a"}, "IW2": {"cell-b"},
+    }
 
     ambiguous = {"plans": [
         plans[0],

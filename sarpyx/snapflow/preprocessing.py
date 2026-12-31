@@ -202,6 +202,7 @@ def run_sentinel_tops_pipeline(
     product_wkt=None,
     grid_path=None,
     official_cells=None,
+    official_cells_by_swath=None,
     cuts_outdir=None,
     product_mode="S1TOPS",
     keep_intermediate=True,
@@ -249,8 +250,9 @@ def run_sentinel_tops_pipeline(
     )
     base_ctx = make_context(product_path, processing_root, "BEAM-DIMAP", gpt_kwargs, create_operator=create_operator)
     if timeseries_output and tiling_metadata and official_cells is not None:
-        requested = _timeseries_swaths_intersecting_grid(
-            product_path, swaths, official_cells,
+        requested = (
+            set(official_cells_by_swath) if official_cells_by_swath is not None
+            else _timeseries_swaths_intersecting_grid(product_path, swaths, official_cells)
         )
         if not requested:
             raise RuntimeError(
@@ -269,6 +271,8 @@ def run_sentinel_tops_pipeline(
         )
         sw_ctx.original_product = product_path
         sw_ctx.metadata.update(tiling_metadata)
+        if official_cells_by_swath is not None:
+            sw_ctx.metadata["official_cells"] = official_cells_by_swath[swath]
         sw_ctx.metadata["swath"] = swath
         sw_ctx.metadata["preserve_swath_tiles"] = timeseries_output
         sw_ctx.metadata["keep_intermediate"] = keep_intermediate

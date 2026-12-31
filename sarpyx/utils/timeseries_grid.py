@@ -391,6 +391,20 @@ def read_plan_grid(sequence_plan):
         if any(not item for item in key) or key in sequence_keys:
             raise ValueError("Sequence plan has missing or duplicate grouping keys")
         sequence_keys.add(key)
+        memberships = plan.get("memberships")
+        if memberships is not None:
+            if not isinstance(memberships, list) or not memberships:
+                raise ValueError("Shared sequence has no source memberships")
+            source_keys = []
+            for membership in memberships:
+                if (not isinstance(membership, dict)
+                        or set(membership) != {"series_id", "modality_id"}
+                        or any(not isinstance(value, str) or not value
+                               for value in membership.values())):
+                    raise ValueError("Invalid shared source membership")
+                source_keys.append((membership["series_id"], membership["modality_id"]))
+            if len(set(source_keys)) != len(source_keys) or key[:2] not in source_keys:
+                raise ValueError("Conflicting shared source memberships")
         products = plan.get("products")
         if not isinstance(products, list) or not products:
             raise ValueError(f"Sequence plan {key} has no ordered products")
