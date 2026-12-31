@@ -28,6 +28,11 @@ sarpyx pipeline s1_tops \
   --param sentinel_swath=IW2
 ```
 
+Orbit-correction failures stop processing by default, including missing orbit
+files and network errors. Prepare the required orbit cache before offline runs.
+Continuing uncorrected requires an explicit `orbit_continue_on_fail=true`;
+a network failure never enables that fallback automatically.
+
 Run the double-product Sentinel-1 InSAR recipe:
 
 ```bash

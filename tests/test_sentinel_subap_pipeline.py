@@ -551,7 +551,7 @@ def test_sentinel_post_chain_forwards_requested_subap_decomposition(tmp_path: Pa
 
 
 @pytest.mark.usefixtures("stub_tops_tc_inventory")
-def test_sentinel_post_chain_continues_on_offline_orbit_download_failure(tmp_path: Path):
+def test_sentinel_post_chain_requires_opt_in_for_offline_orbit_failure(tmp_path: Path):
     merge_calls: list[dict[str, object]] = []
 
     class FakeOp:
@@ -600,12 +600,18 @@ def test_sentinel_post_chain_continues_on_offline_orbit_download_failure(tmp_pat
     _sentinel_post_chain.__globals__["merge_iq_into_pdec"] = fake_merge
 
     op = FakeOp()
-    result = _sentinel_post_chain(op=op, product_path=str(tmp_path / "input.SAFE"))
+    with pytest.raises(RuntimeError, match="Apply-Orbit-File failed"):
+        _sentinel_post_chain(op=op, product_path=str(tmp_path / "input.SAFE"))
+    assert not merge_calls
+    result = _sentinel_post_chain(
+        op=op, product_path=str(tmp_path / "input.SAFE"),
+        orbit_continue_on_fail=True,
+    )
 
     assert Path(result) == tmp_path / "tc.dim"
     assert op.apply_orbit_kwargs == {
         "orbit_type": "Sentinel Precise (Auto Download)",
-        "continue_on_fail": False,
+        "continue_on_fail": True,
     }
     assert len(merge_calls) == 1
     assert Path(merge_calls[0]["src_dim"]) == tmp_path / "deb.dim"

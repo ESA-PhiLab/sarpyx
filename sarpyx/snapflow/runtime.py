@@ -135,17 +135,7 @@ def step_apply_orbit_file(
     if result is not None:
         return result
     error_summary = _last_error(ctx)
-    normalized = error_summary.lower()
-    offline_markers = (
-        "network is unreachable",
-        "unable to connect to http://step.esa.int/auxdata/orbits/",
-        "unable to connect to https://step.esa.int/auxdata/orbits/",
-    )
-    missing_markers = ("no valid orbit file found", "orbit files may be downloaded from copernicus dataspaces")
-    recoverable = any(marker in normalized for marker in offline_markers) or all(
-        marker in normalized for marker in missing_markers
-    )
-    if orbit_continue_on_fail or recoverable:
+    if orbit_continue_on_fail:
         print(f"WARNING: Apply-Orbit-File failed but continuing without orbit correction: {error_summary}")
         return _op_result(ctx)
     raise RuntimeError(f"Apply-Orbit-File failed: {error_summary}")
