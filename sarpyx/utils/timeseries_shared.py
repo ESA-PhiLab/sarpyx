@@ -6,6 +6,7 @@ per-cell or per-sequence store creation.
 from __future__ import annotations
 
 from pathlib import Path
+import re
 
 import numpy as np
 import zarr
@@ -372,6 +373,18 @@ def publish_slot(group, *, row, slot, kind, polarization_data, required_arrays,
     return True
 
 
+def _optional_attributes(attributes):
+    """Keep declarations swath-independent; swath is a sequence coordinate."""
+    attributes = dict(attributes or {})
+    # Native TOPS feature suffixes carry the swath used to generate the band.
+    # A shared variable spans IW1/IW2/IW3 rows, so this is not a global property.
+    # Preserve the polarization and every scientific estimator parameter.
+    match = re.fullmatch(r"IW[123]_(HH|HV|VH|VV)", str(attributes.get("subap_group", "")))
+    if match:
+        attributes["subap_group"] = match[1]
+    return attributes
+
+
 def register_optional_array(group, variable_path, *, dtype, attributes=None):
     """Register a late optional raster and production mask in one store.
 
@@ -384,15 +397,18 @@ def register_optional_array(group, variable_path, *, dtype, attributes=None):
     parts = str(variable_path).split("/")
     if not parts or any(part in {"", ".", ".."} for part in parts):
         raise ValueError("Unsafe optional variable path")
+    attributes = _optional_attributes(attributes)
     availability_path = "/".join(("availability", *parts))
     for path, is_mask in ((variable_path, False), (availability_path, True)):
         parent_name, _, leaf = path.rpartition("/")
         parent = group.require_group(parent_name) if parent_name else group
         if leaf in parent:
             array = parent[leaf]
-            expected = dict(attributes or {}) if not is_mask else {}
+            expected = attributes if not is_mask else {}
             if dict(array.attrs) != expected:
                 raise ValueError(f"Conflicting optional field declaration: {path}")
+            if np.dtype(array.dtype) != np.dtype("bool" if is_mask else dtype):
+                raise ValueError(f"Conflicting optional field dtype: {path}")
             continue
         count = group["cell_id"].shape[0]
         if is_mask:
