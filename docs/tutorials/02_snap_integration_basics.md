@@ -99,7 +99,7 @@ Let's start with individual processing steps:
 ```python
 # Apply radiometric calibration
 print("Applying radiometric calibration...")
-calibrated_path = gpt.Calibration(
+calibrated_path = gpt.calibration(
     Pols=['VV', 'VH'],        # Process both polarizations
     output_complex=False       # Output intensity values
 )
@@ -149,7 +149,7 @@ gpt_terrain = GPT(
 )
 
 print("\\nApplying terrain correction...")
-terrain_corrected_path = gpt_terrain.TerrainCorrection(
+terrain_corrected_path = gpt_terrain.terrain_correction(
     demName='SRTM 3Sec',                    # Digital Elevation Model
     pixelSpacingInMeter=10.0,               # Output resolution: 10m
     demResamplingMethod='BILINEAR_INTERPOLATION',
@@ -175,9 +175,9 @@ print("\\nExecuting chained processing workflow...")
 
 # Chain multiple operations
 final_result = (gpt_chain
-               .Calibration(['VV', 'VH'], output_complex=False)
+               .calibration(['VV', 'VH'], output_complex=False)
                .Speckle_Filter(filterSizeX=5, filterSizeY=5)
-               .TerrainCorrection(pixelSpacingInMeter=20.0))
+               .terrain_correction(pixelSpacingInMeter=20.0))
 
 print(f"Final chained result: {final_result}")
 ```
@@ -200,7 +200,7 @@ gpt_dimap = GPT(
     format='BEAM-DIMAP'  # Native SNAP format
 )
 
-dimap_result = gpt_dimap.Calibration(['VV'])
+dimap_result = gpt_dimap.calibration(['VV'])
 print(f"BEAM-DIMAP result: {dimap_result}")
 print(f"Associated files: {list(Path(dimap_result).parent.glob('*'))}")
 ```
@@ -291,8 +291,8 @@ gpt_subset = GPT(
 print(f"\\nCreating subset centered at {roi_center}...")
 
 subset_result = (gpt_subset
-                .Calibration(['VV', 'VH'])
-                .Subset(
+                .calibration(['VV', 'VH'])
+                .subset(
                     loc=roi_center,
                     sourceBands=['Intensity_VV', 'Intensity_VH'],
                     idx='ROI_01',
@@ -317,7 +317,7 @@ gpt_geo_subset = GPT(
 geo_center = [12.4924, 41.8902]  # Rome, Italy (example)
 geo_size = 0.01  # Approximately 1 km
 
-geographic_subset = gpt_geo_subset.Subset(
+geographic_subset = gpt_geo_subset.subset(
     loc=geo_center,
     sourceBands=['Intensity_VV', 'Intensity_VH'],
     idx='Rome',
@@ -347,11 +347,11 @@ def robust_snap_processing(input_path, output_dir, workflow_name):
         print(f"Starting {workflow_name} processing...")
         
         # Execute processing with error checking
-        result = gpt.Calibration(['VV', 'VH'])
+        result = gpt.calibration(['VV', 'VH'])
         if result is None:
             raise RuntimeError("Calibration failed")
             
-        result = gpt.TerrainCorrection()
+        result = gpt.terrain_correction()
         if result is None:
             raise RuntimeError("Terrain correction failed")
             
@@ -436,9 +436,9 @@ def batch_snap_processing(product_list, base_output_dir):
                 format='GEOTIFF'
             )
             
-            result = (gpt.Calibration(['VV', 'VH'])
+            result = (gpt.calibration(['VV', 'VH'])
                         .Speckle_Filter()
-                        .TerrainCorrection(pixelSpacingInMeter=20))
+                        .terrain_correction(pixelSpacingInMeter=20))
             
             results.append({
                 'input': product_path,

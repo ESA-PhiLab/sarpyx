@@ -1,5 +1,5 @@
 import xml.etree.ElementTree as ET
-from .utilis import iterNodes
+from .utilities import iterNodes
 import os
 import re
 import warnings

@@ -7,6 +7,29 @@ from pyproj import CRS
 from sarpyx.snapflow import runtime, terrain, tile_crs
 
 
+def test_two_thread_budget_does_not_split_complex_tc_heap_and_cache():
+    assert terrain._split_gpt_limits({
+        "gpt_parallelism": 2, "gpt_memory": "10G", "gpt_cache_size": "2G",
+    }) is None
+
+
+def test_subset_step_forwards_geometry_without_decimation(tmp_path):
+    calls = []
+    product = tmp_path / "source.dim"
+    cropped = tmp_path / "source_SUB.dim"
+    op = SimpleNamespace(
+        prod_path=product, subset=lambda **kw: calls.append(kw) or cropped,
+    )
+    ctx = runtime.PipelineContext(product, product, tmp_path, op, {}, {}, {})
+    aoi = "POLYGON ((12 40, 13 40, 13 41, 12 41, 12 40))"
+    runtime.run_steps(ctx, [
+        runtime.PipelineStep("Subset", {"geo_region": aoi, "copy_metadata": True}, "crop"),
+    ])
+    assert calls == [{"geo_region": aoi, "copy_metadata": True}]
+    assert ctx.saved["crop"] == cropped
+    assert ctx.current_product == cropped
+
+
 def _dim(folder, name, bands, offset=400_000):
     folder.mkdir(parents=True)
     target = folder / f"{name}.dim"
@@ -38,7 +61,7 @@ def test_split_correction_uses_same_radar_source_and_materializes_bands(tmp_path
         def tc(output_name, **params):
             seen[outdir.name] = product, fmt, budget, params
             return _dim(outdir, output_name, params["source_bands"])
-        return SimpleNamespace(TerrainCorrection=tc)
+        return SimpleNamespace(terrain_correction=tc)
 
     bands = ["i_IW2_VV", "q_IW2_VV", "Alpha", "Entropy", "Anisotropy"]
     output = terrain.run_split_terrain_correction(
@@ -62,8 +85,8 @@ def test_split_correction_uses_same_radar_source_and_materializes_bands(tmp_path
 def test_append_rejects_shifted_grid_even_when_dimensions_match(tmp_path):
     iq = _dim(tmp_path / "complex", "iq", ["i_IW2_VV", "q_IW2_VV"])
     polar = _dim(tmp_path / "scalar", "polar", ["Alpha", "Entropy"], offset=400_010)
-    with pytest.raises(RuntimeError, match="TC grids differ"):
-        terrain._append_aligned_polarimetry(iq, polar, ["Alpha", "Entropy"])
+    with pytest.raises(RuntimeError, match="Terrain-corrected grids differ"):
+        terrain.append_aligned_bands(iq, polar, ["Alpha", "Entropy"])
     assert not (iq.with_suffix(".data") / "Entropy.img").exists()
 
 

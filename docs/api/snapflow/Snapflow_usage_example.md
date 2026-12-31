@@ -69,7 +69,7 @@ op = GPT(
 )
 
 # Calibrate VV polarization
-calibrated_product = op.Calibration(
+calibrated_product = op.calibration(
     Pols=['VV'],
     output_complex=True
 )
@@ -81,14 +81,14 @@ print(f"Calibrated product: {calibrated_product}")
 
 ```python
 # Deburst for VH polarization
-debursted_product = op.Deburst(Pols=['VH'])
+debursted_product = op.deburst(Pols=['VH'])
 ```
 
 ### 3. Multilooking
 
 ```python
 # Apply 2x2 multilooking
-multilooked_product = op.Multilook(
+multilooked_product = op.multilook(
     nRgLooks=2,
     nAzLooks=2
 )
@@ -98,7 +98,7 @@ multilooked_product = op.Multilook(
 
 ```python
 # Apply land mask using SRTM
-masked_product = op.LandMask(
+masked_product = op.land_mask(
     shoreline_extension=300,
     geometry_name='Buff_750',
     use_srtm=True,
@@ -111,7 +111,7 @@ masked_product = op.LandMask(
 
 ```python
 # Apply CFAR detection
-cfar_product = op.AdaptiveThresholding(
+cfar_product = op.adaptive_thresholding(
     background_window_m=800,
     guard_window_m=500,
     target_window_m=50,
@@ -123,7 +123,7 @@ cfar_product = op.AdaptiveThresholding(
 
 ```python
 # Filter detections by size
-filtered_product = op.ObjectDiscrimination(
+filtered_product = op.object_discrimination(
     min_target_m=35,
     max_target_m=500
 )
@@ -133,7 +133,7 @@ filtered_product = op.ObjectDiscrimination(
 
 ```python
 # Subset by pixel coordinates
-subset_product = op.Subset(
+subset_product = op.subset(
     loc=[1000, 2000],  # x, y pixel coordinates
     sourceBands=['Intensity_VV', 'Intensity_VH'],
     idx='001',
@@ -142,7 +142,7 @@ subset_product = op.Subset(
 )
 
 # Subset by geographic coordinates
-geo_subset = op.Subset(
+geo_subset = op.subset(
     loc=[10.5, 45.3],  # longitude, latitude
     sourceBands=['Intensity_VV'],
     idx='002',
@@ -155,7 +155,7 @@ geo_subset = op.Subset(
 
 ```python
 # Import shapefile for masking
-vector_product = op.ImportVector(
+vector_product = op.import_vector(
     vector_data='./shapefiles/study_area.shp'
 )
 ```
@@ -164,7 +164,7 @@ vector_product = op.ImportVector(
 
 ```python
 # Process ATSR data for SST
-sst_product = op.AatsrSST(
+sst_product = op.aatsr_sst(
     dual=True,
     nadir=True,
     invalid_sst_value=-999.0
@@ -189,13 +189,13 @@ op = GPT(
 )
 
 # Step 1: Deburst
-op.Deburst(Pols=['VV', 'VH'])
+op.deburst(Pols=['VV', 'VH'])
 
 # Step 2: Calibrate (now works on debursted product)
-op.Calibration(Pols=['VV', 'VH'], output_complex=False)
+op.calibration(Pols=['VV', 'VH'], output_complex=False)
 
 # Step 3: Multilook (now works on calibrated product)
-op.Multilook(nRgLooks=4, nAzLooks=1)
+op.multilook(nRgLooks=4, nAzLooks=1)
 
 print(f"Final product: {op.prod_path}")
 ```
@@ -215,16 +215,16 @@ op = GPT(product=input_product, outdir=output_dir)
 
 # Processing chain
 print("Step 1: Debursting...")
-op.Deburst(Pols=['VH'])
+op.deburst(Pols=['VH'])
 
 print("Step 2: Calibration...")
-op.Calibration(Pols=['VH'], output_complex=False)
+op.calibration(Pols=['VH'], output_complex=False)
 
 print("Step 3: Import vector mask...")
-op.ImportVector(vector_data=shapefile)
+op.import_vector(vector_data=shapefile)
 
 print("Step 4: Apply land mask...")
-op.LandMask(
+op.land_mask(
     shoreline_extension=300,
     use_srtm=True,
     invert_geometry=True
@@ -241,17 +241,17 @@ from sarpyx.snapflow.engine import GPT
 op = GPT(product='input.SAFE', outdir='./output/')
 
 # Each method returns the output path or None on failure
-deburst_result = op.Deburst(Pols=['VV'])
+deburst_result = op.deburst(Pols=['VV'])
 if not deburst_result:
     print("Deburst failed!")
     exit(1)
 
-cal_result = op.Calibration(Pols=['VV'])
+cal_result = op.calibration(Pols=['VV'])
 if not cal_result:
     print("Calibration failed!")
     exit(1)
 
-ml_result = op.Multilook(nRgLooks=2, nAzLooks=2)
+ml_result = op.multilook(nRgLooks=2, nAzLooks=2)
 if not ml_result:
     print("Multilook failed!")
     exit(1)
@@ -281,14 +281,14 @@ op = GPT(product=product, outdir=output_dir)
 
 # Preprocessing
 print("Preprocessing...")
-op.Deburst(Pols=['VH'])
-op.Calibration(Pols=['VH'], output_complex=False)
-op.ImportVector(vector_data=land_mask)
-op.LandMask(use_srtm=True, invert_geometry=True)
+op.deburst(Pols=['VH'])
+op.calibration(Pols=['VH'], output_complex=False)
+op.import_vector(vector_data=land_mask)
+op.land_mask(use_srtm=True, invert_geometry=True)
 
 # Ship detection
 print("Detecting ships...")
-op.AdaptiveThresholding(
+op.adaptive_thresholding(
     background_window_m=800,
     guard_window_m=500,
     target_window_m=50,
@@ -296,7 +296,7 @@ op.AdaptiveThresholding(
 )
 
 # Filter detections
-final_product = op.ObjectDiscrimination(
+final_product = op.object_discrimination(
     min_target_m=35,
     max_target_m=500
 )
@@ -380,10 +380,10 @@ for product in products:
     op = GPT(product=product, outdir=output_dir)
     
     try:
-        op.Deburst(Pols=['VH'])
-        op.Calibration(Pols=['VH'])
-        op.ImportVector(vector_data=land_mask)
-        result = op.LandMask()
+        op.deburst(Pols=['VH'])
+        op.calibration(Pols=['VH'])
+        op.import_vector(vector_data=land_mask)
+        result = op.land_mask()
         
         print(f"✓ Success: {result}")
         
@@ -404,8 +404,8 @@ op = GPT(
     format='GeoTIFF'
 )
 
-op.Calibration(Pols=['VV'])
-op.Multilook(nRgLooks=2, nAzLooks=2)
+op.calibration(Pols=['VV'])
+op.multilook(nRgLooks=2, nAzLooks=2)
 
 # Output will be .tif files instead of .dim
 ```
@@ -426,7 +426,7 @@ rois = [
 
 # Extract each ROI
 for roi in rois:
-    subset = op.Subset(
+    subset = op.subset(
         loc=roi['loc'],
         sourceBands=['Intensity_VV', 'Intensity_VH'],
         idx=roi['idx'],
@@ -451,24 +451,24 @@ op.prod_type = 'COSMO-SkyMed'
 
 # COSMO workflow
 print("Multilooking...")
-op.Multilook(nRgLooks=2, nAzLooks=2)
+op.multilook(nRgLooks=2, nAzLooks=2)
 
 print("Calibration...")
-op.Calibration(Pols=['HH'], output_complex=False)
+op.calibration(Pols=['HH'], output_complex=False)
 
 print("Land masking...")
-op.ImportVector(vector_data='./masks/land.shp')
-op.LandMask()
+op.import_vector(vector_data='./masks/land.shp')
+op.land_mask()
 
 print("CFAR detection...")
-op.AdaptiveThresholding(
+op.adaptive_thresholding(
     background_window_m=650,
     guard_window_m=400,
     target_window_m=25,
     pfa=6.5
 )
 
-op.ObjectDiscrimination(min_target_m=35, max_target_m=500)
+op.object_discrimination(min_target_m=35, max_target_m=500)
 
 print(f"✓ Complete: {op.prod_path}")
 ```
@@ -480,7 +480,7 @@ print(f"✓ Complete: {op.prod_path}")
 ### 1. **Check Operation Success**
 
 ```python
-result = op.Calibration(Pols=['VV'])
+result = op.calibration(Pols=['VV'])
 if result:
     print(f"Success: {result}")
 else:
@@ -493,9 +493,9 @@ else:
 from sarpyx.utils.io import delProd
 
 # Save intermediate paths
-deb_path = op.Deburst(Pols=['VH'])
-cal_path = op.Calibration(Pols=['VH'])
-final_path = op.Multilook(nRgLooks=2, nAzLooks=2)
+deb_path = op.deburst(Pols=['VH'])
+cal_path = op.calibration(Pols=['VH'])
+final_path = op.multilook(nRgLooks=2, nAzLooks=2)
 
 # Delete intermediate products
 if deb_path:
@@ -523,7 +523,7 @@ op = GPT(product='product.SAFE', outdir='./output/')
 op.prod_type = 'Sentinel-1'  # or 'COSMO-SkyMed', 'SAOCOM'
 
 # Now operations can adapt to product type
-op.LandMask()
+op.land_mask()
 ```
 
 ---

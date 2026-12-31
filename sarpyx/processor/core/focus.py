@@ -1,4 +1,8 @@
 import argparse
+from ._shared_utils import (
+    cleanup_variables, flush_mem, initialize_params, multiply, multiply_inplace,
+    print_memory, timing_decorator_factory,
+)
 from typing import Dict, Any, Optional, Union, Tuple, Callable, List
 try:
     import torch
@@ -13,10 +17,6 @@ import math
 from pathlib import Path 
 import matplotlib.pyplot as plt
 import copy 
-import gc
-from functools import wraps
-import psutil
-import time
 from os import environ
 
 try:
@@ -37,190 +37,9 @@ from ..utils.viz import dump
 # ---------- Global settings ----------
 environ['OMP_NUM_THREADS'] = '16' # Set OpenMP threads for parallel processing
 __VTIMING__ = False
+timing_decorator = timing_decorator_factory(lambda: __VTIMING__)
 
 
-
-# ---------- Decorators and utility functions ----------
-def timing_decorator(func: Callable) -> Callable:
-    """Decorator to measure and print function execution time.
-    
-    Args:
-        func: The function to measure.
-        
-    Returns:
-        The wrapped function with timing measurement.
-    """
-    @wraps(func)
-    def wrapper(*args, **kwargs):
-        start_time = time.time()
-        result = func(*args, **kwargs)
-        elapsed_time = time.time() - start_time
-        if __VTIMING__:
-            print(f'Elapsed time for {func.__name__}: {elapsed_time:.4f} seconds')
-        else:
-            # Only print if __VTIMING__ is enabled
-            pass
-        return result
-    return wrapper
-
-def print_memory() -> None:
-    """Print current RAM memory usage percentage."""
-    print(f'RAM memory usage: {psutil.virtual_memory().percent}%')
-
-def flush_mem(func: Callable) -> Callable:
-    """Decorator for memory-efficient operations with monitoring.
-    
-    Args:
-        func: The function to wrap.
-        
-    Returns:
-        The wrapped function with memory monitoring and cleanup.
-    """
-    @wraps(func)
-    def wrapper(*args, **kwargs):
-        # Monitor memory before
-        initial_memory = psutil.virtual_memory().percent
-        
-        # Execute function
-        result = func(*args, **kwargs)
-        
-        # Force garbage collection
-        gc.collect()
-        
-        # Monitor memory after
-        final_memory = psutil.virtual_memory().percent
-        
-        # Print memory change if verbose
-        if hasattr(args[0], '_verbose') and args[0]._verbose:
-            print(f'Memory usage: {initial_memory:.1f}% -> {final_memory:.1f}% '
-                  f'(Δ{final_memory - initial_memory:+.1f}%)')
-        
-        return result
-    return wrapper
-
-def cleanup_variables(*variables: Any) -> None:
-    """Explicitly delete variables and run garbage collection.
-    
-    Args:
-        *variables: Variables to delete.
-    """
-    for var in variables:
-        del var
-    gc.collect()
-
-def initialize_params(
-    device: Optional["torch.device"] = None,
-    slant_range_vec: Optional[np.ndarray] = None,
-    D: Optional[np.ndarray] = None,
-    c: Optional[float] = None,
-    len_range_line: Optional[int] = None,
-    range_sample_freq: Optional[float] = None,
-    wavelength: Optional[float] = None
-) -> Dict[str, Any]:
-    """Initialize processing parameters dictionary.
-    
-    Args:
-        device: PyTorch device for computation.
-        slant_range_vec: Slant range vector.
-        D: Cosine of instantaneous squint angle.
-        c: Speed of light.
-        len_range_line: Length of range line.
-        range_sample_freq: Range sampling frequency.
-        wavelength: Radar wavelength.
-        
-    Returns:
-        Dictionary containing all parameters.
-    """
-    return {key: value for key, value in locals().items()}
-
-def multiply_inplace(
-    a: Union[np.ndarray, "torch.Tensor"],
-    b: Union[np.ndarray, "torch.Tensor"]
-) -> Union[np.ndarray, "torch.Tensor"]:
-    """Multiply two arrays element-wise in-place with broadcasting support.
-    
-    Args:
-        a: First array (modified in-place).
-        b: Second array.
-        
-    Returns:
-        Reference to modified first array.
-        
-    Raises:
-        ValueError: If arrays have incompatible shapes for broadcasting.
-    """
-    if hasattr(a, 'shape') and hasattr(b, 'shape'):
-        # Check if shapes are compatible for broadcasting
-        if a.shape != b.shape and b.size != 1 and a.size != 1:
-            # For 2D array * 1D array, the 1D array should match one of the 2D dimensions
-            if len(a.shape) == 2 and len(b.shape) == 1:
-                if b.shape[0] == a.shape[1]:
-                    # Broadcasting along range dimension - use numpy broadcasting
-                    pass  # NumPy will handle this automatically
-                elif b.shape[0] == a.shape[0]:
-                    # Need to reshape for azimuth dimension broadcasting
-                    b = b.reshape(-1, 1)
-                else:
-                    raise ValueError(f'1D array length ({b.shape[0]}) does not match either dimension of 2D array {a.shape}')
-    
-    # Perform in-place multiplication
-    try:
-        if isinstance(a, np.ndarray):
-            np.multiply(a, b, out=a)
-        else:  # torch tensor
-            a.mul_(b)
-        return a
-    except (ValueError, RuntimeError) as e:
-        raise ValueError(f'Arrays have incompatible shapes for in-place broadcasting: {a.shape} and {b.shape}. '
-                       f'Original error: {str(e)}') from e
-
-def multiply(
-    a: Union[np.ndarray, "torch.Tensor"],
-    b: Union[np.ndarray, "torch.Tensor"],
-    debug: bool = False,
-) -> Union[np.ndarray, "torch.Tensor"]:
-    """Multiply two arrays element-wise with broadcasting support.
-    
-    Args:
-        a: First array.
-        b: Second array.
-        
-    Returns:
-        Element-wise multiplication result.
-        
-    Raises:
-        ValueError: If arrays have incompatible shapes for broadcasting.
-    """
-    if hasattr(a, 'shape') and hasattr(b, 'shape'):
-        # Check if shapes are compatible for broadcasting
-        if a.shape != b.shape and b.size != 1 and a.size != 1:
-            # Try to understand the broadcasting scenario
-            if debug:
-                print(f'Debug: Attempting to multiply arrays with shapes {a.shape} and {b.shape}')
-            
-            # For 2D array * 1D array, the 1D array should match one of the 2D dimensions
-            if len(a.shape) == 2 and len(b.shape) == 1:
-                if debug:
-                    if b.shape[0] == a.shape[1]:
-                        print(f'Debug: Broadcasting 1D array along range dimension (axis=1)')
-                    elif b.shape[0] == a.shape[0]:
-                        print(f'Debug: Need to reshape 1D array for azimuth dimension (axis=0)')
-                        b = b.reshape(-1, 1)  # Reshape for broadcasting along azimuth
-                    else:
-                        raise ValueError(f'1D array length ({b.shape[0]}) does not match either dimension of 2D array {a.shape}')
-            
-            # Allow broadcasting for compatible shapes
-            try:
-                result = a * b
-                if debug:
-                    print(f'Debug: Broadcasting successful, result shape: {result.shape}')
-                return result
-            except (ValueError, RuntimeError) as e:
-                print(f'Debug: Broadcasting failed with error: {str(e)}')
-                raise ValueError(f'Arrays have incompatible shapes for broadcasting: {a.shape} and {b.shape}. '
-                               f'Original error: {str(e)}') from e
-    
-    return a * b
 
 @flush_mem
 @timing_decorator

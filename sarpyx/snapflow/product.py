@@ -183,6 +183,9 @@ def infer_product_mode(product_path: Path) -> str:
     name = product_path.name.upper()
     stem = product_path.stem.upper()
     as_path = product_path.as_posix().upper()
+    # Explicit S1 names take precedence over sensor names in parent AOI labels.
+    if re.match(r"^S1[ABCD]_", name):
+        as_path = name
     if "NISAR" in as_path or ("GSLC" in as_path and product_path.suffix.lower() == ".h5"):
         return "NISAR"
     if any(t in as_path for t in ("TSX", "TDX", "TERRASAR", "TANDEMX")):
@@ -191,8 +194,8 @@ def infer_product_mode(product_path: Path) -> str:
         return "CSG"
     if any(t in as_path for t in ("BIOMASS", "/BIO", "_BIO", "-BIO")):
         return "BM"
-    if re.search(r"(?:^|[^A-Z0-9])S1[ABC](?:_|[^A-Z0-9])", as_path):
-        mode_match = re.search(r"S1[ABC]_([A-Z0-9]{2})_", stem)
+    if re.search(r"(?:^|[^A-Z0-9])S1[ABCD](?:_|[^A-Z0-9])", as_path):
+        mode_match = re.search(r"S1[ABCD]_([A-Z0-9]{2})_", stem)
         mode_token = mode_match.group(1) if mode_match else None
         if mode_token in {"IW", "EW"}:
             return "S1TOPS"

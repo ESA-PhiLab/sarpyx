@@ -1,0 +1,33 @@
+{
+  "evidence_type": "measured installed-SNAP regression fixture",
+  "convention": "pixel-center",
+  "snap_version": "SNAP Core 13.0.0, build 202510291442; space2 sarpyx2",
+  "evidence_root": "/lustre/scratch/1001/worldsar_engine_tmp/OUT/u10010006-official-grid-probe-20261222T144446Z",
+  "job_id": "201774.pbs",
+  "exit_status": 0,
+  "scope": "Real 1024x1024 pre-TC subset, complex VV, EPSG:32611. Not full official-cell integration.",
+  "commands": [
+    "See evidence_root/snap-probe-record.json for exact argv, source DIMAP digest, and full installed SNAP Core manifest.",
+    "Subset: region=12496,5609,1024,1024; sourceBands=i_IW2_VV,q_IW2_VV; copyMetadata=true; BEAM-DIMAP.",
+    "Terrain-Correction: sourceBands=i_IW2_VV,q_IW2_VV; outputComplex=true; demName=Copernicus 30m Global DEM; pixelSpacingInMeter=10; mapProjection=EPSG:32611; alignToStandardGrid=true; standardGridOriginX=0; standardGridOriginY=0; nodataValueAtSea=false; imgResamplingMethod=BILINEAR_INTERPOLATION; BEAM-DIMAP.",
+    "Repeat identical Terrain-Correction with standardGridOriginX=5 and standardGridOriginY=5."
+  ],
+  "measured_transforms": [
+    {
+      "requested_origin": [0, 0],
+      "transform_gdal": [425845, 10, 0, 3977665, 0, -10],
+      "envi_transform_gdal": [425845, 10, 0, 3977665, 0, -10],
+      "first_pixel_center": [425850, 3977660],
+      "shape": [1475, 633],
+      "epsg": 32611
+    },
+    {
+      "requested_origin": [5, 5],
+      "transform_gdal": [425850, 10, 0, 3977660, 0, -10],
+      "envi_transform_gdal": [425850, 10, 0, 3977660, 0, -10],
+      "first_pixel_center": [425855, 3977655],
+      "shape": [1474, 632],
+      "epsg": 32611
+    }
+  ]
+}

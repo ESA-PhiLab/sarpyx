@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from sarpyx.snapflow.runtime import PipelineStep
+from sarpyx.utils.timeseries_grid import snap_grid_alignment_params
 
 ####################################### DEBUG MODE                      #################################
 DEBUG=False
@@ -51,20 +52,36 @@ def steps(
     orbit_continue_on_fail: bool = False,
     sentinel_tc_source_band: str | None = None,
     sentinel_subap_decompositions: list[int] | None = None,
+    timeseries_output: bool = False,
+    timeseries_grid_resolution: float = DEFAULT_PIXEL_SPACING_M,
+    official_cells=None,
     sentinel_pdec_window_size: int = PDEC_PARAMS["window_size"],
+    sentinel_swath: str | None = None,
+    sentinel_first_burst: int | None = None,
+    sentinel_last_burst: int | None = None,
+    aoi_wkt: str | None = None,
 ):
+    split_params = {
+        "subswath": sentinel_swath or TOPS_SPLIT_PARAMS["subswath"],
+        "first_burst_index": sentinel_first_burst or DEFAULT_FIRST_BURST,
+        "last_burst_index": sentinel_last_burst or DEFAULT_LAST_BURST,
+    }
     subap_params = dict(TOPS_SUBAP_PARAMS)
     subap_params["n_decompositions"] = sentinel_subap_decompositions or DEFAULT_SUBAP_DECOMPOSITIONS
     tc_params = {
         "map_projection": DEFAULT_MAP_PROJECTION,
         "pixel_spacing_in_meter": DEFAULT_PIXEL_SPACING_M,
+        **(snap_grid_alignment_params(official_cells)
+           if timeseries_output else {}),
         "source_bands": [sentinel_tc_source_band] if sentinel_tc_source_band else None,
         "ordered_tops_bands": True,
         "split_polarimetric_resampling": True,
         "save_selected_source_band": True,
     }
-    return [
-        PipelineStep("TopsarSplit", dict(TOPS_SPLIT_PARAMS), "split"),
+    if timeseries_output:
+        tc_params["radar_coverage"] = True
+    recipe = [
+        PipelineStep("TopsarSplit", split_params, "split"),
         PipelineStep("ApplyOrbitFile", {"orbit_type": orbit_type, "orbit_continue_on_fail": orbit_continue_on_fail}, "orbit"),
         PipelineStep("Calibration", {"output_complex": True}, "cal"),
         PipelineStep("TopsarDerampDemod", {}, "deramp"),
@@ -76,6 +93,19 @@ def steps(
             {"src_ref": "subaps", "pdec_ref": "pdec", "is_tops": True, "overwrite_copied_files": False, "backup": False},
             "merged",
         ),
+    ]
+    if aoi_wkt is not None:
+        from shapely import wkt
+
+        aoi = wkt.loads(aoi_wkt)
+        if aoi.geom_type != "Polygon" or aoi.is_empty or not aoi.is_valid:
+            raise ValueError("aoi_wkt must be a valid, non-empty WGS84 polygon")
+        # Features were computed on the full selected radar aperture. Crop only
+        # the materialized raster passed to expensive terrain correction.
+        recipe.append(PipelineStep(
+            "Subset", {"geo_region": aoi.wkt, "copy_metadata": True}, "merged_aoi",
+        ))
+    return recipe + [
         PipelineStep("TerrainCorrection", tc_params, "tc"),
         PipelineStep("WorldSARTiling", {"intermediate_ref": "tc", "collect": True}, "tiling"),
     ]

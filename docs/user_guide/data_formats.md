@@ -85,6 +85,19 @@ sarpyx integrates with ESA's SNAP (Sentinel Application Platform) for advanced p
 - **GeoTIFF**: `.tif` for final products
 - **HDF5**: `.h5` for complex datasets
 
+Convert an existing WorldSAR HDF5 tile without invoking SNAP:
+
+```bash
+sarpyx convert-h5-to-zarr --input tile.h5 --output tile.zarr \
+  --chunk-size 32 32
+```
+
+The output defaults to the sibling `.zarr` path. Existing output is rejected
+unless `--overwrite` is explicitly supplied.
+
+Python tile conversion, validation, and reporting helpers live in
+`sarpyx.utils.worldsar_tiles`, covering both HDF5 and Zarr.
+
 ### Processing Chain Output
 ```python
 from sarpyx.snapflow.engine import GPT
@@ -93,7 +106,7 @@ from sarpyx.snapflow.engine import GPT
 gpt = GPT(product_path="input.zip", outdir="output/")
 
 # Calibration (outputs BEAM-DIMAP by default)
-cal_product = gpt.Calibration(Pols=['VV', 'VH'])
+cal_product = gpt.calibration(Pols=['VV', 'VH'])
 
 # Export to GeoTIFF for external use
 gpt.format = 'GeoTIFF'
@@ -295,7 +308,7 @@ target_srs = osr.SpatialReference()
 target_srs.ImportFromEPSG(32633)  # UTM Zone 33N
 
 # Reproject if needed
-gdal.Warp('output_reprojected.tif', 'input.tif', dstSRS=target_srs)
+gdal.warp('output_reprojected.tif', 'input.tif', dstSRS=target_srs)
 ```
 
 ### Issue 3: Complex Data Visualization

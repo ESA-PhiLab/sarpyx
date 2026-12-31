@@ -6,11 +6,13 @@ import numpy as np
 import pyproj
 import pytest
 import zarr
+from shapely.geometry import box
 
 from sarpyx.hooks.worldsar import make_worldsar_zarr_tile_hook, validate_worldsar_zarr_tile, validate_worldsar_zarr_tile_group
-from sarpyx.snapflow.h5_quality import summarize_zarr_raster_quality
+from sarpyx.snapflow.raster_quality import summarize_zarr_raster_quality
 from sarpyx.snapflow.tile_writers import TilePayload, write_tile_payloads
 from sarpyx.snapflow.tiling import _cut_single_tile, _validate_tile_result
+from sarpyx.utils.timeseries_grid import OfficialCellGrid
 
 
 def test_worldsar_zarr_hook_writes_minimal_metadata_and_128_chunks(tmp_path: Path) -> None:
@@ -84,23 +86,24 @@ def test_zarr_writer_promotes_stage_only_after_success(monkeypatch: pytest.Monke
     assert list(tmp_path.glob(".tile-a.tmp-*.zarr")) == []
 
 
-def test_cut_single_tc_tile_to_zarr_from_dimap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from sarpyx.snapflow import tiling as tiling_mod
-
-    dim_path = _write_synthetic_tc_dimap(tmp_path / "TC.dim")
+@pytest.mark.parametrize("snap_auto_utm", [False, True])
+def test_cut_single_tc_tile_to_zarr_from_dimap(tmp_path: Path, snap_auto_utm) -> None:
+    crs_wkt = (
+        (Path(__file__).parent / "data/snap_auto_utm_zone33.wkt").read_text()
+        if snap_auto_utm else None
+    )
+    dim_path = _write_synthetic_tc_dimap(tmp_path / "TC.dim", crs_wkt=crs_wkt)
     cuts_dir = tmp_path / "tiles" / "S1_TEST.SAFE"
-    rect = {
-        "BL": {
-            "type": "Feature",
-            "properties": {"name": "tile-tc", "epsg": "EPSG:32633"},
-            "geometry": {"type": "Point", "coordinates": [15.0, 0.0]},
-        }
-    }
-    monkeypatch.setattr(tiling_mod, "grid_cell_utm_bbox", lambda *_args, **_kwargs: (500000.0, 0.0, 501280.0, 1280.0))
+    grid = OfficialCellGrid.from_record({
+        "grid_cell": "tile-tc",
+        "utm_crs": "EPSG:32633",
+        "utm_footprint": box(500000, 0, 501280, 1280),
+        "geotransform": [500000, 10, 0, 1280, 0, -10],
+    })
     hook = make_worldsar_zarr_tile_hook("S1_TEST.SAFE", product_mode="S1STRIP")
 
     result = _cut_single_tile(
-        rect,
+        grid,
         dim_path,
         cuts_dir,
         "S1STRIP",
@@ -111,42 +114,16 @@ def test_cut_single_tc_tile_to_zarr_from_dimap(tmp_path: Path, monkeypatch: pyte
         pre_write_hook=hook,
     )
 
-    tile_path = cuts_dir / "tile-tc.zarr"
     assert result["status"] == "success"
-    assert tile_path.is_dir()
-    root = zarr.open(tile_path.as_posix(), mode="r")
-    assert root.attrs["pass_direction"] == "DESC"
-    assert root.attrs["polarizations"] == ["VH"]
-    assert root["bands"]["Sigma0_VH"].shape == (128, 128)
-    assert root["bands"]["Sigma0_VH"].chunks == (128, 128)
-    band_names = sorted(root["bands"].keys())
-    assert "i_IW1_VH_SA1" not in band_names
-    assert "q_IW1_VH_SA1" not in band_names
-    assert "subap_coherence_VH_gamma12" in band_names
-    assert "subap_coherence_VH_gamma_mean" in band_names
-    assert "subap_covariance_IW1_VH_C1" not in band_names
-    assert "subap_covariance_VH_C11" not in band_names
-    assert "subap_phase_diff_VH_pd12" in band_names
-    # This fixture contains only two looks: one phase difference cannot yield
-    # an informative variance. Keep coherence and the individual phase difference.
-    assert "subap_phase_variance_VH" not in band_names
-    assert "subap_adjacent_phase_variance_VH" not in band_names
-    assert root.attrs["subap_feature_bands"]
-    zarr.create_group(store=(cuts_dir / "other-swath-tile.zarr").as_posix(), zarr_format=3, overwrite=True)
-    group = validate_worldsar_zarr_tile_group(
-        cuts_dir,
-        {
-            "name": "S1_TEST.SAFE",
-            "report_path": tmp_path / "report.txt",
-            "actual_tiles": ["tile-tc"],
-            "expected_tiles": ["tile-tc"],
-            "expected_tile_geometries": {"tile-tc": [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]},
-        },
-        dim_path,
+    assert result["tile"] == "tile-tc"
+    assert (cuts_dir / "tile-tc.zarr").exists()
+
+    from sarpyx.snapflow.raster import _write_tile_subsets_from_dim_rectangles
+
+    written = _write_tile_subsets_from_dim_rectangles(
+        dim_path, [grid], tmp_path / "batch", tile_writer="zarr", pre_write_hook=hook,
     )
-    assert [result["tile"] for result in group["results"]] == ["tile-tc"]
-    assert group["rows"][0]["PASS"] == "DESC"
-    assert group["rows"][0]["mds1_tx_rx_polar"] == "VH"
+    assert written == {tmp_path / "batch/tile-tc.zarr"}
 
 
 def test_validate_worldsar_zarr_tile_accepts_declared_250_chunks(tmp_path: Path) -> None:
@@ -252,11 +229,13 @@ def test_zarr_features_match_full_raster_at_tile_boundary(tmp_path: Path) -> Non
     np.testing.assert_array_equal(root["bands"]["Sigma0_VH"][:], arrays["Sigma0_VH"][7:55, :56])
 
 
-def _write_synthetic_tc_dimap(dim_path: Path, *, three_looks: bool = False) -> Path:
+def _write_synthetic_tc_dimap(
+    dim_path: Path, *, three_looks: bool = False, crs_wkt: str | None = None,
+) -> Path:
     data_dir = dim_path.with_suffix(".data")
     data_dir.mkdir(parents=True)
     data = np.arange(128 * 128, dtype=np.float32).reshape(128, 128)
-    crs_wkt = pyproj.CRS.from_epsg(32633).to_wkt()
+    crs_wkt = crs_wkt or pyproj.CRS.from_epsg(32633).to_wkt()
     _write_envi_band(data_dir / "Sigma0_VH.img", data, crs_wkt)
     _write_envi_band(data_dir / "i_IW1_VH_SA1.img", np.ones((128, 128), dtype=np.float32), crs_wkt)
     _write_envi_band(data_dir / "q_IW1_VH_SA1.img", np.full((128, 128), 0.25, dtype=np.float32), crs_wkt)

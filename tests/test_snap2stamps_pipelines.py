@@ -26,7 +26,6 @@ from sarpyx.snapflow.snap2stamps import (
     select_topsar_export_pipeline,
     select_topsar_split_pipeline,
 )
-from sarpyx.snapflow.snap2stamps_pipelines import PairProducts as CompatPairProducts
 
 
 def _touch(path: Path) -> Path:
@@ -402,7 +401,3 @@ def test_run_pair_workflow_rejects_single_input_workflows(tmp_path: Path):
 
     with pytest.raises(ValueError, match="not pair-based"):
         run_pair_workflow(pair=pair, outdir=tmp_path / "proc", workflow="psi_post_unwrap")
-
-
-def test_compatibility_alias_reexports_canonical_types():
-    assert CompatPairProducts is PairProducts

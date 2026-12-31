@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import importlib
-import sys
 from pathlib import Path
 
 import h5py
@@ -10,7 +9,7 @@ import numpy as np
 import pytest
 import zarr
 
-from sarpyx.utils.worldsar_h5 import (
+from sarpyx.utils.worldsar_tiles import (
     CORE_METADATA_KEYS,
     _collect_cut_report_texts,
     _collect_raster_sample_panels,
@@ -27,8 +26,9 @@ from sarpyx.utils.worldsar_h5 import (
     validate_h5_tile,
     write_h5_validation_report_pdf,
 )
-from sarpyx.cli import worldsar
-from sarpyx.snapflow.h5_quality import summarize_h5_raster_quality
+from sarpyx.cli.main import create_parser
+from sarpyx.cli.convert import convert_h5_to_zarr
+from sarpyx.snapflow.raster_quality import summarize_h5_raster_quality
 from sarpyx.snapflow.report_manifest import hydrate_tiling_result, write_tiling_manifest
 from sarpyx.snapflow.reports import _validate_tile_group
 from sarpyx.snapflow.tile_crs import prepare_products_by_epsg
@@ -303,18 +303,18 @@ def test_run_tiling_routes_rectangles_to_matching_epsg_products(tmp_path: Path, 
     from sarpyx.snapflow import tiling as tiling_mod
     tiling_mod = importlib.reload(tiling_mod)
 
-    def rectangle(name: str, epsg: str, x0: float) -> dict:
-        props = {'name': name, 'epsg': epsg}
-        return {
-            'TL': {'properties': props, 'geometry': {'coordinates': [x0, 1.0]}},
-            'TR': {'properties': props, 'geometry': {'coordinates': [x0 + 1.0, 1.0]}},
-            'BR': {'properties': props, 'geometry': {'coordinates': [x0 + 1.0, 0.0]}},
-            'BL': {'properties': props, 'geometry': {'coordinates': [x0, 0.0]}},
-        }
+    from shapely.geometry import box
+    from sarpyx.utils.timeseries_grid import OfficialCellGrid
 
-    rect_32 = rectangle('tile32', 'EPSG:32632', 0.0)
-    rect_33 = rectangle('tile33', 'EPSG:32633', 1.0)
-    rect_stale = rectangle('stale_other_swath', 'EPSG:32632', 2.0)
+    def cell(name: str, epsg: int, x0: float) -> OfficialCellGrid:
+        return OfficialCellGrid(
+            name, epsg, 1, 1, (x0, 10.0, 0.0, 10.0, 0.0, -10.0),
+            box(x0, 0.0, x0 + 10.0, 10.0), box(x0, 0.0, x0 + 1.0, 1.0),
+        )
+
+    rect_32 = cell('tile32', 32632, 0.0)
+    rect_33 = cell('tile33', 32633, 1.0)
+    rect_stale = cell('stale_other_swath', 32632, 2.0)
     source = tmp_path / 'source.SAFE'
     intermediate = tmp_path / 'intermediate.dim'
     grid = tmp_path / 'grid.geojson'
@@ -330,7 +330,7 @@ def test_run_tiling_routes_rectangles_to_matching_epsg_products(tmp_path: Path, 
     (stale_dir / 'stale_other_swath.h5').write_bytes(b'h5')
     calls = []
 
-    monkeypatch.setattr(tiling_mod, 'select_intersecting_grid_rectangles', lambda *_args, **_kwargs: [rect_32, rect_33, rect_stale])
+    monkeypatch.setattr(tiling_mod, 'select_intersecting_cells', lambda *_args, **_kwargs: [rect_32, rect_33, rect_stale])
     monkeypatch.setattr(tiling_mod, 'extract_product_id', lambda _path: 'PRODUCT')
     monkeypatch.setattr(
         tiling_mod,
@@ -339,7 +339,7 @@ def test_run_tiling_routes_rectangles_to_matching_epsg_products(tmp_path: Path, 
     )
 
     def fake_cut(rect, product, cuts_dir, *_args):
-        tile = rect['BL']['properties']['name']
+        tile = rect.grid_cell
         calls.append((tile, Path(product)))
         if tile == 'stale_other_swath':
             return {'tile': tile, 'status': 'skipped', 'reason': 'outside raster bounds', 'output_path': str(cuts_dir / f'{tile}.h5')}
@@ -374,33 +374,28 @@ def test_run_tiling_routes_rectangles_to_matching_epsg_products(tmp_path: Path, 
 
 
 def test_grid_cell_intersection_selection_keeps_edge_tiles(tmp_path: Path) -> None:
-    import json
-
     from shapely.geometry import Point, Polygon
 
-    from sarpyx.snapflow.tile_selection import _grid_cell_rectangle, select_intersecting_grid_rectangles
+    from sarpyx.snapflow.tile_selection import select_intersecting_cells
+    from sarpyx.utils.timeseries_grid import grid_from_plan_record
 
-    feature = {
-        'type': 'Feature',
-        'properties': {'name': 'edge-tile', 'row': '461U', 'col': '101R', 'epsg': 'EPSG:32633'},
-        'geometry': {'type': 'Point', 'coordinates': [12.0, 41.5]},
-    }
-    rectangle = _grid_cell_rectangle(feature)
-    coords = {corner: rectangle[corner]['geometry']['coordinates'] for corner in ('TL', 'TR', 'BR', 'BL')}
+    fixture_path = Path(__file__).parent / "data" / "major_tom_pixel10m_fixture.json"
+    records = json.loads(fixture_path.read_text())["records"]
+    grid = grid_from_plan_record(records["486U_639L"])
+    polygon = grid.geographic_footprint
+    coords = list(polygon.exterior.coords)
     edge_polygon = Polygon([
-        coords['TL'],
-        coords['TR'],
-        coords['BR'],
-        ((coords['BR'][0] + coords['BL'][0]) / 2.0, (coords['BR'][1] + coords['BL'][1]) / 2.0),
-        ((coords['TL'][0] + coords['BL'][0]) / 2.0, (coords['TL'][1] + coords['BL'][1]) / 2.0),
+        coords[0], coords[1], coords[2],
+        ((coords[2][0] + coords[3][0]) / 2,
+         (coords[2][1] + coords[3][1]) / 2),
+        ((coords[0][0] + coords[3][0]) / 2,
+         (coords[0][1] + coords[3][1]) / 2),
     ])
-    assert not edge_polygon.contains(Point(*coords['BL']))
-    grid = tmp_path / 'grid.geojson'
-    grid.write_text(json.dumps({'type': 'FeatureCollection', 'features': [feature]}), encoding='utf-8')
-
-    selected = select_intersecting_grid_rectangles(edge_polygon.wkt, grid)
-
-    assert [item['BL']['properties']['name'] for item in selected] == ['edge-tile']
+    assert not edge_polygon.contains(Point(*coords[3]))
+    selected = select_intersecting_cells(
+        edge_polygon.wkt, {grid.grid_cell: grid},
+    )
+    assert [item.grid_cell for item in selected] == ["486U_639L"]
 
 
 def test_prepare_products_by_epsg_reruns_terrain_correction_from_pre_tc_source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -460,16 +455,14 @@ def test_prepare_products_by_epsg_reruns_terrain_correction_from_pre_tc_source(t
     ]
 
 
-def test_worldsar_h5_to_zarr_only_mode_creates_sibling_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_h5_to_zarr_command_creates_sibling_store(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     input_tile = tmp_path / 'tile_only.h5'
     _write_tile(input_tile)
 
-    monkeypatch.setattr(sys, 'argv', ['worldsar.py', '--input', str(input_tile), '--h5-to-zarr-only'])
-
-    with pytest.raises(SystemExit) as excinfo:
-        worldsar.main()
-
-    assert excinfo.value.code == 0
+    args = create_parser().parse_args([
+        "convert-h5-to-zarr", "--input", str(input_tile),
+    ])
+    assert convert_h5_to_zarr(args) == 0
 
     output = capsys.readouterr().out
     summary = json.loads(output)
@@ -618,26 +611,24 @@ def test_extract_tile_geometry_from_abstract_metadata_falls_back_to_center_only(
 
 
 def test_normalize_expected_tile_geometries_preserves_tile_names() -> None:
-    rectangles = [
-        {
-            'TL': {'geometry': {'coordinates': [10.0, 45.0]}},
-            'TR': {'geometry': {'coordinates': [10.1, 45.0]}},
-            'BR': {'geometry': {'coordinates': [10.1, 44.9]}},
-            'BL': {'geometry': {'coordinates': [10.0, 44.9]}, 'properties': {'name': 'tile-a'}},
-        },
-        {
-            'TL': {'geometry': {'coordinates': [10.1, 45.0]}},
-            'TR': {'geometry': {'coordinates': [10.2, 45.0]}},
-            'BR': {'geometry': {'coordinates': [10.2, 44.9]}},
-            'BL': {'geometry': {'coordinates': [10.1, 44.9]}, 'properties': {'name': 'tile-b'}},
-        },
-    ]
+    from shapely.geometry import box
+    from sarpyx.utils.timeseries_grid import OfficialCellGrid
 
-    normalized = normalize_expected_tile_geometries(rectangles)
+    cells = [
+        OfficialCellGrid(
+            name, 32633, 1, 1, (500000, 10, 0, 4600000, 0, -10),
+            box(500000, 4599990, 500010, 4600000),
+            box(x0, 44.9, x0 + .1, 45.0),
+        )
+        for name, x0 in (("tile-a", 10.0), ("tile-b", 10.1))
+    ]
+    normalized = normalize_expected_tile_geometries(cells)
 
     assert sorted(normalized) == ['tile-a', 'tile-b']
-    assert normalized['tile-a'][0] == (10.0, 45.0)
-    assert normalized['tile-a'][-1] == (10.0, 45.0)
+    assert set(normalized['tile-a']) == {
+        (10.0, 44.9), (10.1, 44.9), (10.1, 45.0), (10.0, 45.0),
+    }
+    assert normalized['tile-a'][-1] == normalized['tile-a'][0]
 
 
 def _synthetic_validation_group() -> dict[str, object]:
@@ -867,28 +858,31 @@ def test_tiling_manifest_hydrates_regenerated_report_metadata(tmp_path: Path) ->
     assert hydrated['expected_tile_geometries']['tile-a'][0] == [10.0, 45.0]
 
 
-def test_cut_report_text_fallback_preserves_summary_counts(tmp_path: Path) -> None:
+def test_report_hydration_uses_structured_json_without_writing(tmp_path: Path) -> None:
     cut_report = tmp_path / 'product_cuts_report_SUCCESS.txt'
-    cut_report.write_text(
-        '\n'.join(
-            [
-                'WorldSAR tile cutting report',
-                'Product WKT: POLYGON ((10 45, 10.1 45, 10.1 44.9, 10 44.9, 10 45))',
-                'Expected tiles: 5',
-                'Actual tiles on disk: 3',
-                'Skipped tiles (outside raster bounds): 1',
-                'Skipped tiles (incomplete raster coverage): 1',
-                '',
-                'Skipped tiles:',
-                '- tile-skip-a: outside raster bounds | /tmp/tile-skip-a.h5',
-                '- tile-skip-b: incomplete raster coverage | /tmp/tile-skip-b.h5',
-            ]
-        )
-        + '\n',
-        encoding='utf-8',
-    )
+    cut_report.write_text('human-readable rendering only\n', encoding='utf-8')
+    structured = {
+        'report_path': cut_report,
+        'candidate_tiles': ['tile-a', 'tile-b', 'tile-c', 'tile-d', 'tile-e'],
+        'expected_tiles': ['tile-a', 'tile-b', 'tile-c'],
+        'actual_tiles': ['tile-a', 'tile-b', 'tile-c'],
+        'skipped_tiles': ['tile-skip-a', 'tile-skip-b'],
+        'candidate_tile_geometries': {},
+        'expected_tile_geometries': {},
+    }
+    write_tiling_manifest(cut_report, structured)
 
     hydrated = hydrate_tiling_result({'report_path': cut_report})
+    missing_report = tmp_path / 'missing-report.txt'
+    assert hydrate_tiling_result({'report_path': missing_report}) == {
+        'report_path': missing_report,
+    }
+    assert not missing_report.with_suffix('.json').exists()
+    bad_report = tmp_path / 'bad-report.txt'
+    bad_report.with_suffix('.json').write_text('[not an object]', encoding='utf-8')
+    with pytest.raises(ValueError, match='manifest JSON'):
+        hydrate_tiling_result({'report_path': bad_report})
+    assert bad_report.with_suffix('.json').read_text(encoding='utf-8') == '[not an object]'
     group = {
         'name': 'IW1',
         'results': [
@@ -905,4 +899,3 @@ def test_cut_report_text_fallback_preserves_summary_counts(tmp_path: Path) -> No
     assert summary['actual'] == 3
     assert summary['skipped'] == 2
     assert hydrated['skipped_tiles'] == ['tile-skip-a', 'tile-skip-b']
-    assert hydrated['report_source_wkt'].startswith('POLYGON')

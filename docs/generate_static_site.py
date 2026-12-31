@@ -689,7 +689,6 @@ def figma_specs() -> list[dict[str, Any]]:
             "purpose": "Show coupling between high-traffic modules.",
             "nodes": [
                 {"id": "cli_main", "label": "sarpyx.cli.main", "type": "module"},
-                {"id": "cli_worldsar", "label": "sarpyx.cli.worldsar", "type": "module"},
                 {"id": "snap_engine", "label": "sarpyx.snapflow.engine", "type": "module"},
                 {"id": "focus_core", "label": "sarpyx.processor.core.focus", "type": "module"},
                 {"id": "decode_core", "label": "sarpyx.processor.core.decode", "type": "module"},
@@ -697,9 +696,7 @@ def figma_specs() -> list[dict[str, Any]]:
                 {"id": "geos", "label": "sarpyx.utils.geos", "type": "module"},
             ],
             "edges": [
-                {"source": "cli_main", "target": "cli_worldsar", "label": "dispatch"},
-                {"source": "cli_worldsar", "target": "snap_engine", "label": "GPT wrapper"},
-                {"source": "cli_worldsar", "target": "geos", "label": "tiling geometry"},
+                {"source": "cli_main", "target": "snap_engine", "label": "pipeline execution"},
                 {"source": "decode_core", "target": "zarr_utils", "label": "persist decode output"},
                 {"source": "focus_core", "target": "zarr_utils", "label": "persist focused slices"},
             ],
@@ -894,7 +891,6 @@ python -m pip install -e .
 
 gpt -h
 sarpyx --help
-sarpyx worldsar --help
 sarpyx pipeline --help
 </code></pre>
 
@@ -976,13 +972,12 @@ sarpyx focus --input /data/decoded/product.zarr --output /data/focused
 sarpyx decode --help
 sarpyx focus --help
 sarpyx shipdet --help
-sarpyx worldsar --help
 </code></pre>
 
   <h2 id=\"common-workflow\">Common Workflow</h2>
   <ol>
     <li>Prepare input products and grid files.</li>
-    <li>Run decode/focus (or mission pipeline via worldsar).</li>
+    <li>Run decode/focus or an explicit sarpyx pipeline recipe.</li>
     <li>Export products and inspect metrics.</li>
     <li>Optionally upload outputs using <code>sarpyx upload</code>.</li>
   </ol>
@@ -1052,7 +1047,7 @@ def make_architecture_page(module_items: list[dict[str, Any]], specs: list[dict[
   <ul>
     <li>Command-style CLI dispatch in <code>sarpyx.cli.main</code>.</li>
     <li>Wrapper abstraction for external GPT execution in <code>sarpyx.snapflow.engine.GPT</code>.</li>
-    <li>Pipeline orchestration helpers in <code>sarpyx.snapflow.snap2stamps</code> with a deprecated compatibility alias at <code>sarpyx.snapflow.snap2stamps_pipelines</code>.</li>
+    <li>Pipeline orchestration helpers in <code>sarpyx.snapflow.snap2stamps</code>.</li>
     <li>Manager-style APIs for structured Zarr data access in <code>sarpyx.utils.zarr_utils</code>.</li>
   </ul>
 
@@ -1130,12 +1125,12 @@ sarpyx decode --input /data/extracted/S1A_*.SAFE --output /data/decoded
 sarpyx focus --input /data/decoded/product.zarr --output /data/focused
 </code></pre>
 
-  <h3 id=\"workflow-worldsar-tiling\">Mission Pipeline and Tiling</h3>
-  <pre><code class=\"language-bash\">sarpyx worldsar \
+  <h3 id=\"workflow-worldsar-tiling\">Frozen-Plan Pipeline and Tiling</h3>
+  <pre><code class=\"language-bash\">sarpyx pipeline s1_tops \
   --input /data/product.SAFE \
   --output /data/preprocessed \
   --cuts-outdir /data/tiles \
-  --grid-path /data/grid/grid_10km.geojson
+  --sequence-plan /data/sequence-plan.json
 </code></pre>
 
   <h2 id=\"advanced-usage\">Advanced Usage</h2>

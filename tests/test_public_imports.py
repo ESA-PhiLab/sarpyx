@@ -1,6 +1,8 @@
 import importlib
+import importlib.util
 from pathlib import Path
 
+import pytest
 from setuptools import find_packages
 
 
@@ -16,6 +18,8 @@ def test_package_exports_snapflow_and_snap_alias() -> None:
 
 
 def test_reported_public_modules_import() -> None:
+    if importlib.util.find_spec("torch") is None:
+        pytest.skip("optional torch dependency is not installed")
     for module_name in (
         'sarpyx.processor.algorithms.mbautofocus',
         'sarpyx.processor.core.subaperture',
@@ -43,6 +47,8 @@ def test_variance_package_is_in_installable_package_set() -> None:
 
 
 def test_data_and_processor_utils_exports_are_explicit() -> None:
+    if importlib.util.find_spec("torch") is None:
+        pytest.skip("optional torch dependency is not installed")
     from sarpyx.processor import data, utils
 
     assert 'read_tif' in data.__all__

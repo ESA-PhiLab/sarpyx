@@ -13,7 +13,7 @@ import rasterio
 from rasterio.windows import Window
 
 from .meta import Handler
-from . import utilis as ut
+from . import utilities as ut
 from .subap_envi import _ensure_subap_output_space, _estimate_subap_output_bytes, write_envi_bsq_float32
 from sarpyx.snapflow.dim_updater import update_dim_add_bands_from_data_dir
 

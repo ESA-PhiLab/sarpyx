@@ -40,7 +40,9 @@ def polarimetric_tc_params(tc_params: dict, bands: list[str]) -> dict:
 def _split_gpt_limits(gpt_kwargs: dict) -> tuple[dict, dict] | None:
     """Return conservative parallel budgets only when the caller set all limits."""
     q = gpt_kwargs.get("gpt_parallelism")
-    if not isinstance(q, int) or q < 2:
+    # With only two threads, splitting gives the expensive complex pass one
+    # thread and half the cache/heap. Sequential passes keep its full budget.
+    if not isinstance(q, int) or q < 3:
         return None
     unit_to_mb = {"m": 1, "g": 1024}
     budget = {}
@@ -71,25 +73,26 @@ def _require_payload(product: Path, bands: list[str]) -> None:
             raise RuntimeError(f"Missing or duplicate DIMAP raster {band} in {product}")
 
 
-def _append_aligned_polarimetry(iq: Path, polar: Path, bands: list[str]) -> None:
-    validate_same_dimensions(polar, iq)
-    iq_crs = CRS.from_wkt(_read_crs_wkt(iq))
-    polar_crs = CRS.from_wkt(_read_crs_wkt(polar))
-    if not iq_crs.equals(polar_crs, ignore_axis_order=True) or not all(
+def append_aligned_bands(target: Path, source: Path, bands: list[str]) -> None:
+    """Append materialized bands without resampling after checking the map grids."""
+    validate_same_dimensions(source, target)
+    target_crs = CRS.from_wkt(_read_crs_wkt(target))
+    source_crs = CRS.from_wkt(_read_crs_wkt(source))
+    if not target_crs.equals(source_crs, ignore_axis_order=True) or not all(
         math.isclose(a, b, rel_tol=0, abs_tol=1e-7)
-        for a, b in zip(_read_geotransform(iq), _read_geotransform(polar), strict=True)
+        for a, b in zip(_read_geotransform(target), _read_geotransform(source), strict=True)
     ):
-        raise RuntimeError(f"Complex and polarimetric TC grids differ: {iq}, {polar}")
-    _require_payload(polar, bands)
-    if set(spectral_band_names(iq)) & set(bands):
-        raise RuntimeError(f"Refusing to replace existing polarimetric bands in {iq}")
+        raise RuntimeError(f"Terrain-corrected grids differ: {target}, {source}")
+    _require_payload(source, bands)
+    if set(spectral_band_names(target)) & set(bands):
+        raise RuntimeError(f"Refusing to replace existing bands in {target}")
     for band in bands:
         for ext in ("hdr", "img"):
-            if (iq.with_suffix(".data") / f"{band}.{ext}").exists():
-                raise RuntimeError(f"Polarimetric payload already exists in {iq}: {band}.{ext}")
-    copy_materialized_src_files(polar.with_suffix(".data"), iq.with_suffix(".data"), bands, overwrite=False)
-    clone_source_raster_metadata(polar, iq, bands)
-    _require_payload(iq, bands)
+            if (target.with_suffix(".data") / f"{band}.{ext}").exists():
+                raise RuntimeError(f"Band payload already exists in {target}: {band}.{ext}")
+    copy_materialized_src_files(source.with_suffix(".data"), target.with_suffix(".data"), bands, overwrite=False)
+    clone_source_raster_metadata(source, target, bands)
+    _require_payload(target, bands)
 
 
 def run_split_terrain_correction(
@@ -114,7 +117,7 @@ def run_split_terrain_correction(
 
         def run(branch, params, budget):
             op = create_operator(source, stage / branch, "BEAM-DIMAP", **budget)
-            result = op.TerrainCorrection(output_name=output_name, **params)
+            result = op.terrain_correction(output_name=output_name, **params)
             if not result or not Path(result).is_file():
                 raise RuntimeError(f"{branch} Terrain Correction failed: {op.last_error_summary()}")
             return Path(result)
@@ -133,7 +136,7 @@ def run_split_terrain_correction(
                 iq, polar = iq_task.result(), pol_task.result()
 
         _require_payload(iq, iq_params["source_bands"])
-        _append_aligned_polarimetry(iq, polar, polar_bands)
+        append_aligned_bands(iq, polar, polar_bands)
         # Publish DIM last so a reader never sees a product with missing rasters.
         iq.with_suffix(".data").rename(final.with_suffix(".data"))
         iq.rename(final)
